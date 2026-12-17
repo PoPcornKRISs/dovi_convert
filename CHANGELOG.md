@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`schedule on|off|show`:** Nightly `auto` run via a systemd timer (`--time HH:MM`); prints a cron line where systemd is not available.
 - **`status --json`:** Machine-readable status for dashboards and scripts.
 - **Scan cache:** FEL analysis verdicts are cached per file (path, size, modification time), so `scan`, `convert` and `auto` don't re-analyze files they have already checked. `--refresh` bypasses the cache.
+- **Write-access check:** `setup` and `auto` test that the media folders are writable and explain the fix for unprivileged LXC containers with a NAS mount (uid 100000 mapping, NFS squash, SMB `uid=`/`gid=` options, `lxc.idmap`). `auto` skips folders it can't write to.
 - **`--library` / `-L`** for `scan` and `convert`: use the saved media folders (recursive) instead of typing paths.
 - **`install_lxc.sh`:** One-shot installer for Proxmox LXC containers (Debian/Ubuntu).
 - **Dependency installer:** Installs `dovi_tool` from its GitHub releases when no package exists (no Homebrew needed), works as root without `sudo`, and refreshes apt package lists first (fresh LXC templates have none).

@@ -123,6 +123,8 @@ This installs `dovi_convert` to `/usr/local/bin` and runs `dovi_convert setup`, 
 
 Already have the script? Just run `dovi_convert setup` (or `dovi_convert setup /mnt/media` to save a specific folder). Remember to mount the media share into the container first, e.g. on the Proxmox host: `pct set <CTID> -mp0 /tank/media,mp=/mnt/media`.
 
+**Unprivileged LXC with a NAS mount:** converting needs write access to the media folders (the original is renamed and the new file is written next to it). Root in an unprivileged container is uid 100000 on the host, so NAS files often show up as `nobody` and are read-only. `setup` checks this and explains the fix.
+
 ### How much is converted?
 
 ```bash

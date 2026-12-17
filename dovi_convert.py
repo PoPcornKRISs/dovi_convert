@@ -999,6 +999,52 @@ class MediaLibrary:
         data["media_dirs"] = [str(Path(d).resolve()) for d in dirs]
         MediaLibrary.save_config(data)
 
+    # ---- permissions ------------------------------------------------------
+
+    @staticmethod
+    def write_problem(folder: Path) -> Optional[str]:
+        """Return why dovi_convert can't write in this folder (or in a folder holding
+        one of its MKV files), or None when writing works.
+
+        Conversion renames the original and writes the new file next to it, so the
+        media folders must be writable. In an unprivileged LXC with a NAS share mounted
+        from the Proxmox host this is often not the case.
+        """
+        targets = [folder]
+        first = next(MediaLibrary.iter_media_files(folder), None)
+        if first is not None and first.parent != folder:
+            targets.append(first.parent)
+        for target in targets:
+            probe = target / f".dovi_convert_write_test.{os.getpid()}"
+            try:
+                probe.touch()
+                probe.unlink()
+            except Exception as e:
+                try:
+                    st = target.stat()
+                    owner = f"owner uid {st.st_uid}, gid {st.st_gid}"
+                except OSError:
+                    owner = "owner unknown"
+                return f"{target}: {e.__class__.__name__} ({owner})"
+        return None
+
+    @staticmethod
+    def print_write_help(container: str) -> None:
+        uid = os.geteuid() if hasattr(os, "geteuid") else 0
+        print("  dovi_convert needs write access: it renames the original and writes the new file")
+        print("  next to it. Fixes:")
+        if container == "lxc":
+            print("  - Unprivileged LXC: root in the container is uid 100000 on the Proxmox host. Files on")
+            print("    the NAS owned by another user show up as 'nobody' (uid 65534) and are read-only.")
+            print("    a) NFS: map all users to one account on the NAS (e.g. 'all_squash' to a user with")
+            print("       write access), or give uid/gid 100000 write access to the share.")
+            print("    b) SMB/CIFS mounted on the host: add uid=100000,gid=100000 (or a mapped user)")
+            print("       to the mount options in /etc/fstab on the host, then remount.")
+            print("    c) Or map your NAS user into the container with lxc.idmap in /etc/pve/lxc/<CTID>.conf.")
+        else:
+            print(f"  - Give user uid {uid} write access to the media folders, or run as a user who has it.")
+        print("  - Check with:  touch <media folder>/test && rm <media folder>/test")
+
     # ---- walking ----------------------------------------------------------
 
     @staticmethod
@@ -4040,8 +4086,27 @@ class DoviConvertApp:
                             chosen.append(found[int(part) - 1][0])
 
         if chosen:
-            MediaLibrary.save_dirs(chosen)
-            print(f"{GREEN}Saved {len(chosen)} media folder(s) to {CONFIG_FILE}{RESET}")
+            try:
+                MediaLibrary.save_dirs(chosen)
+                print(f"{GREEN}Saved {len(chosen)} media folder(s) to {CONFIG_FILE}{RESET}")
+            except Exception as e:
+                print(f"{RED}Could not save {CONFIG_FILE}: {e}{RESET}")
+                deps_ok = False
+            print()
+            print(f"{BOLD}Write access{RESET}")
+            problems = 0
+            for d in chosen:
+                problem = MediaLibrary.write_problem(d)
+                if problem:
+                    problems += 1
+                    print(f"  {RED}✗{RESET} {problem}")
+                else:
+                    print(f"  {GREEN}✓{RESET} {d}")
+            if problems:
+                print()
+                print(f"  {RED}Scanning and status work, but converting will fail in these folders.{RESET}")
+                MediaLibrary.print_write_help(container)
+                deps_ok = False
         else:
             print("No folders saved.")
         print()
@@ -4265,6 +4330,18 @@ class DoviConvertApp:
             self.config.auto_yes = True
             print(f"{BLUE}{BOLD}dovi_convert auto{RESET} - {time.strftime('%Y-%m-%d %H:%M')}")
             print(f"Folders: {', '.join(str(d) for d in dirs)}")
+
+            writable = []
+            for d in dirs:
+                problem = MediaLibrary.write_problem(d)
+                if problem:
+                    print(f"{RED}No write access, skipping folder: {problem}{RESET}")
+                else:
+                    writable.append(d)
+            if not writable:
+                MediaLibrary.print_write_help(SystemInfo.container_type())
+                return 1
+            dirs = writable
 
             files = self.collect_inputs([str(d) for d in dirs], "convert", LIBRARY_RECURSIVE_DEPTH)
             cutoff = time.time() - settle_minutes * 60
