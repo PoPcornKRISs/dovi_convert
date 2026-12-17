@@ -1318,6 +1318,22 @@ class Jellyfin:
             return False, f"no answer ({e.__class__.__name__}: {e})"
 
     @staticmethod
+    def find_local() -> Optional[str]:
+        """Return the address of a Jellyfin server running on this machine, if any."""
+        for url in ("http://127.0.0.1:8096",):
+            try:
+                req = urllib.request.Request(url + "/System/Info/Public",
+                                             headers={"User-Agent": f"dovi_convert/{VERSION}"})
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=3) as resp:
+                    info = json.loads(resp.read() or b"{}")
+                if "Version" in info or "ServerName" in info:
+                    return url
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
     def map_path(path: Path) -> str:
         p = str(path)
         for local, remote in sorted(Jellyfin.settings()["path_map"].items(), key=lambda kv: -len(kv[0])):
@@ -4333,9 +4349,19 @@ class DoviConvertApp:
         elif auto_yes:
             print("  Not connected (run 'dovi_convert jellyfin' to set it up).")
         else:
+            local = Jellyfin.find_local()
+            if local:
+                print(f"  Found Jellyfin on this machine: {local}")
+                prompt = f"  Jellyfin address (Enter = {local}, '-' to skip): "
+            else:
+                prompt = "  Jellyfin address, e.g. http://192.168.1.20:8096 (Enter to skip): "
             try:
-                jf_url = input("  Jellyfin address, e.g. http://192.168.1.20:8096 (Enter to skip): ").strip()
+                jf_url = input(prompt).strip()
             except EOFError:
+                jf_url = "-"
+            if local and not jf_url:
+                jf_url = local
+            if jf_url == "-":
                 jf_url = ""
             if jf_url:
                 if not re.match(r"^https?://", jf_url):
