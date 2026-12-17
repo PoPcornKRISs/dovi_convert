@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`setup` command:** Checks the system (OS, LXC/Docker detection, CPU) and lists installed tools with versions, installs missing ones and finds media folders automatically. Saved to `~/.config/dovi_convert/config.json` (override with `DOVI_CONVERT_MEDIA_DIRS`).
+- **`status` command:** Shows how many percent of the Dolby Vision files are already Profile 8.1, with a per-folder breakdown, the change since the last run and an optional list of remaining Profile 7 files (`-v`). Fast MediaInfo-only check with a per-file cache (`--refresh` to bypass).
+- **`--library` / `-L`** for `scan` and `convert`: use the saved media folders (recursive) instead of typing paths.
+- **`install_lxc.sh`:** One-shot installer for Proxmox LXC containers (Debian/Ubuntu).
+- **Dependency installer:** Installs `dovi_tool` from its GitHub releases when no package exists (no Homebrew needed), works as root without `sudo`, and refreshes apt package lists first (fresh LXC templates have none).
 - **Docker:** New `UMASK` environment variable to control file creation permissions on bind-mounted volumes. Defaults to `022` (standard Linux: `rw-r--r--`). Set to `000` for UNRAID compatibility (`rw-rw-rw-`, matching UNRAID's shared `nobody:users` model) or `002` for typical NAS / multi-user media setups (`rw-rw-r--`, group-writable).
 - **Docker:** Added support for rootless Docker by allowing `PUID=0` and `PGID=0` when container root maps to unprivileged outer IDs.
 

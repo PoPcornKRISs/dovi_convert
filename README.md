@@ -107,6 +107,38 @@ services:
 
 Access the web terminal at `http://<your-docker-host>:7681`.
 
+## Proxmox LXC: Automatic Setup
+
+Inside a Debian/Ubuntu LXC (as root):
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/PoPcornKRISs/dovi_convert/main/install_lxc.sh)"
+```
+
+This installs `dovi_convert` to `/usr/local/bin` and runs `dovi_convert setup`, which:
+
+- shows the system (OS, container type, CPU) and which tools are present,
+- installs what is missing: `ffmpeg`, `mkvtoolnix`, `mediainfo` via apt, and `dovi_tool` from its GitHub releases (Debian has no package for it). Works as root without sudo and runs `apt-get update` first,
+- searches `/mnt`, `/media`, `/data`, `/srv`, `/storage`, `/share`, `/home` for folders with MKV files and saves the ones you pick, so you don't have to type paths again.
+
+Already have the script? Just run `dovi_convert setup` (or `dovi_convert setup /mnt/media` to save a specific folder). Remember to mount the media share into the container first, e.g. on the Proxmox host: `pct set <CTID> -mp0 /tank/media,mp=/mnt/media`.
+
+### How much is converted?
+
+```bash
+dovi_convert status        # % of Dolby Vision files that are Profile 8.1, per folder
+dovi_convert status -v     # also list the files that are still Profile 7
+```
+
+`status` only reads the format with MediaInfo (no RPU analysis), so it is fast, and results are cached per file. Percentage = Profile 8.1 files / (Profile 7 + Profile 8.1 files). It also shows the change since the last check.
+
+### Use the saved folders
+
+```bash
+dovi_convert scan --library --candidates   # what can be converted
+dovi_convert convert --library             # convert all safe files
+```
+
 ## Basic Usage
 
 ```bash

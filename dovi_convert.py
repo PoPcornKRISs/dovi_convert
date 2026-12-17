@@ -29,6 +29,7 @@ from contextlib import contextmanager
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import signal
@@ -41,7 +42,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 # =============================================================================
 # CONSTANTS
@@ -71,6 +72,35 @@ ANSI_ESCAPE_RE = re.compile(r"\033\[[0-9;]*m")
 # Cache directory
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "dovi_convert"
 UPDATE_FILE = CACHE_DIR / "latest_version"
+STATUS_CACHE_FILE = CACHE_DIR / "status_cache.json"
+
+# Config directory (saved media folders etc.)
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "dovi_convert"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+
+# Where to look for media folders when none are configured.
+# Typical places for Proxmox LXC bind mounts, NAS shares, Docker volumes and home dirs.
+MEDIA_SEARCH_ROOTS = ["/mnt", "/media", "/data", "/srv", "/storage", "/share", "/home", "/volume1"]
+
+# Folder names never worth descending into while looking for media
+SKIP_DIR_NAMES = {
+    "@eaDir", "#recycle", "#snapshot", "$RECYCLE.BIN", "System Volume Information",
+    "lost+found", "node_modules", "__pycache__", "proc", "sys", "dev",
+}
+
+# Max folder depth below a search root when discovering media folders
+DISCOVERY_MAX_DEPTH = 8
+
+# Folder depth used by scan/convert --library
+LIBRARY_RECURSIVE_DEPTH = 10
+
+# dovi_tool GitHub releases (used when no package manager provides it)
+DOVI_TOOL_RELEASE_API = "https://api.github.com/repos/quietvoid/dovi_tool/releases/latest"
+
+# Make a user-local dovi_tool (installed by `setup` without root) visible to this process
+_LOCAL_BIN = Path.home() / ".local" / "bin"
+if (_LOCAL_BIN / "dovi_tool").exists() and str(_LOCAL_BIN) not in os.environ.get("PATH", "").split(os.pathsep):
+    os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + str(_LOCAL_BIN)
 
 # Dependency map: command -> (brew, apt, dnf, pacman)
 DEP_MAP = {
@@ -145,6 +175,9 @@ class ParsedArgs:
     candidates_only: bool = False     # scan
     verbose: bool = False             # convert (batch mode - show detailed output)
     create_backup: bool = False       # convert (create EL backup before conversion)
+    library: bool = False             # scan, convert (use saved media folders)
+    refresh: bool = False             # status (ignore cached results)
+    skip_install: bool = False        # setup (only check, don't install)
 
     # Path options
     temp_dir: Optional[Path] = None   # convert, batch, backup, restore
@@ -170,7 +203,8 @@ class FlagDef:
 FLAGS = [
     # Global flag (applies to all commands)
     FlagDef("--debug", "debug",
-            frozenset({"convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore"})),
+            frozenset({"convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore",
+                       "setup", "status"})),
 
     # convert flags
     FlagDef("--force", "force", frozenset({"convert"}), short="-f"),
@@ -182,14 +216,21 @@ FLAGS = [
             takes_value=True),
     FlagDef("--backup", "create_backup", frozenset({"convert"}), short="-b"),
     FlagDef("--hdr10", "hdr10", frozenset({"convert"})),
-    FlagDef("--yes", "yes", frozenset({"convert", "cleanup"}), short="-y"),
+    FlagDef("--yes", "yes", frozenset({"convert", "cleanup", "setup"}), short="-y"),
     FlagDef("--include-simple", "include_simple", frozenset({"convert"})),
     FlagDef("--recursive", "recursive", frozenset({"scan", "convert", "cleanup"}), short="-r",
             takes_value=True, optional_value=True, default_value=5),
-    FlagDef("--verbose", "verbose", frozenset({"convert"}), short="-v"),
+    FlagDef("--verbose", "verbose", frozenset({"convert", "status"}), short="-v"),
+    FlagDef("--library", "library", frozenset({"scan", "convert", "status"}), short="-L"),
 
     # scan only
     FlagDef("--candidates", "candidates_only", frozenset({"scan"})),
+
+    # status only
+    FlagDef("--refresh", "refresh", frozenset({"status"})),
+
+    # setup only
+    FlagDef("--skip-install", "skip_install", frozenset({"setup"})),
 
     # restore only
     FlagDef("--source", "backup_source", frozenset({"restore"}), takes_value=True),
@@ -369,6 +410,29 @@ def find_l1_values(obj, max_vals: list) -> None:
             find_l1_values(item, max_vals)
 
 
+def classify_hdr_string(mi: str) -> str:
+    """Map a MediaInfo HDR description to 'p7', 'p8', 'dv_other', 'hdr' or 'sdr'.
+
+    Mirrors the decision matrix in DoviConvertApp.determine_action.
+    """
+    if "dvhe.07" in mi or "Profile 7" in mi:
+        return "p7"
+    if "dvhe.08" in mi or "Profile 8" in mi:
+        return "p8"
+    if "Dolby Vision" in mi or "dvhe." in mi:
+        return "dv_other"
+    if "2094" in mi or "HLG" in mi or "Hybrid Log Gamma" in mi or "2086" in mi or "HDR10" in mi:
+        return "hdr"
+    return "sdr"
+
+
+def progress_bar(fraction: float, width: int = 40) -> str:
+    """Render a text progress bar, e.g. '██████░░░░'."""
+    fraction = max(0.0, min(1.0, fraction))
+    filled = int(round(fraction * width))
+    return "█" * filled + "░" * (width - filled)
+
+
 def truncate_middle(filename: str, max_width: int) -> str:
     """Truncate filename in the middle, preserving start and end."""
     if len(filename) <= max_width:
@@ -527,6 +591,9 @@ class DependencyManager:
     """Handles dependency checking and auto-installation."""
     
     PM_INDEX = {"brew": 0, "apt": 1, "dnf": 2, "pacman": 3}
+
+    # Commands each command actually needs (others are only checked by `setup`)
+    STATUS_DEPS = ["mediainfo"]
     
     @staticmethod
     def get_pkg_name(cmd: str, pm: str) -> str:
@@ -537,6 +604,21 @@ class DependencyManager:
         return cmd
     
     @staticmethod
+    def privilege_prefix() -> Optional[List[str]]:
+        """Command prefix for system-wide installs.
+
+        Returns [] when running as root (typical in a Proxmox LXC, where sudo is
+        often not installed), ["sudo"] when sudo is available, None otherwise.
+        """
+        if sys.platform == "darwin":
+            return []
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return []
+        if shutil.which("sudo"):
+            return ["sudo"]
+        return None
+
+    @staticmethod
     def check_pkg_available(pkg: str, pm: str) -> bool:
         """Check if package is available in repos."""
         try:
@@ -544,6 +626,8 @@ class DependencyManager:
                 result = subprocess.run(["brew", "info", pkg], capture_output=True)
             elif pm == "apt":
                 result = subprocess.run(["apt-cache", "show", pkg], capture_output=True)
+                # apt-cache show exits 0 for purely virtual packages, require real output
+                return result.returncode == 0 and b"Package:" in result.stdout
             elif pm == "dnf":
                 result = subprocess.run(["dnf", "info", pkg], capture_output=True)
             elif pm == "pacman":
@@ -563,44 +647,162 @@ class DependencyManager:
             return ("", "", False, False)
         
         has_brew = shutil.which("brew") is not None
+        prefix = DependencyManager.privilege_prefix()
+        sudo = "sudo " if prefix else ""
+        needs_sudo = bool(prefix)
         
-        if shutil.which("apt"):
-            return ("apt", "sudo apt install -y", True, False)
+        if shutil.which("apt-get"):
+            return ("apt", f"{sudo}env DEBIAN_FRONTEND=noninteractive apt-get install -y", needs_sudo, False)
         if shutil.which("dnf"):
-            return ("dnf", "sudo dnf install -y", True, False)
+            return ("dnf", f"{sudo}dnf install -y", needs_sudo, False)
         if shutil.which("pacman"):
-            return ("pacman", "sudo pacman -S --noconfirm", True, True)
+            return ("pacman", f"{sudo}pacman -S --noconfirm", needs_sudo, True)
         if has_brew:
             return ("brew", "brew install", False, False)
         
         return ("", "", False, False)
     
     @staticmethod
-    def find_missing() -> List[str]:
-        """Find missing dependencies."""
+    def find_missing(cmds: Optional[List[str]] = None) -> List[str]:
+        """Find missing dependencies (all of DEP_MAP, or only the given commands)."""
         missing = []
-        for cmd in DEP_MAP.keys():
+        for cmd in (cmds if cmds is not None else DEP_MAP.keys()):
             if not shutil.which(cmd):
                 if cmd not in missing:
                     missing.append(cmd)
         return missing
+
+    @staticmethod
+    def get_tool_version(cmd: str) -> str:
+        """Best-effort version string of an installed tool ('' if unknown)."""
+        path = shutil.which(cmd)
+        if not path:
+            return ""
+        flag = {"mediainfo": "--Version", "ffmpeg": "-version"}.get(cmd, "--version")
+        try:
+            result = subprocess.run([path, flag], capture_output=True, text=True, timeout=10)
+        except Exception:
+            return ""
+        text = (result.stdout or "") + "\n" + (result.stderr or "")
+        match = re.search(r"v?(\d+\.\d+(?:\.\d+)?)", text)
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _apt_update(prefix: List[str]) -> None:
+        """Refresh apt package lists (fresh LXC templates ship with empty lists)."""
+        print("Refreshing package lists (apt-get update)... ", end="", flush=True)
+        try:
+            result = subprocess.run(
+                prefix + ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update"],
+                capture_output=True, timeout=600
+            )
+            print(f"{GREEN}Done.{RESET}" if result.returncode == 0 else f"{MAGENTA}Failed (continuing).{RESET}")
+        except Exception:
+            print(f"{MAGENTA}Failed (continuing).{RESET}")
+
+    @staticmethod
+    def install_dovi_tool_from_github() -> bool:
+        """Download the latest static dovi_tool binary from GitHub releases.
+
+        Installs to /usr/local/bin when running as root, else ~/.local/bin.
+        Returns True on success.
+        """
+        if not sys.platform.startswith("linux"):
+            return False
+        arch = {
+            "x86_64": "x86_64", "amd64": "x86_64",
+            "aarch64": "aarch64", "arm64": "aarch64",
+        }.get(platform.machine().lower())
+        if not arch:
+            print(f"{MAGENTA}Unsupported CPU architecture: {platform.machine()}{RESET} ", end="")
+            return False
+
+        headers = {"User-Agent": f"dovi_convert/{VERSION}", "Accept": "application/vnd.github+json"}
+        try:
+            req = urllib.request.Request(DOVI_TOOL_RELEASE_API, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                release = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            print(f"{RED}GitHub lookup failed ({e}).{RESET} ", end="")
+            return False
+
+        asset_url = None
+        for asset in release.get("assets", []):
+            name = asset.get("name", "")
+            if name.endswith(".tar.gz") and f"{arch}-unknown-linux-musl" in name:
+                asset_url = asset.get("browser_download_url")
+                break
+        if not asset_url:
+            print(f"{RED}No Linux {arch} build in latest release.{RESET} ", end="")
+            return False
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            dest_dir = Path("/usr/local/bin")
+        else:
+            dest_dir = Path.home() / ".local" / "bin"
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                archive = Path(tmp) / "dovi_tool.tar.gz"
+                req = urllib.request.Request(asset_url, headers={"User-Agent": headers["User-Agent"]})
+                with urllib.request.urlopen(req, timeout=120) as resp, open(archive, "wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+                with tarfile.open(archive, "r:gz") as tar:
+                    member = next(
+                        (m for m in tar.getmembers() if m.isfile() and Path(m.name).name == "dovi_tool"),
+                        None
+                    )
+                    if member is None:
+                        print(f"{RED}Archive has no dovi_tool binary.{RESET} ", end="")
+                        return False
+                    src = tar.extractfile(member)
+                    if src is None:
+                        return False
+                    target = dest_dir / "dovi_tool"
+                    tmp_target = dest_dir / ".dovi_tool.download"
+                    with open(tmp_target, "wb") as out:
+                        shutil.copyfileobj(src, out)
+                    tmp_target.chmod(0o755)
+                    tmp_target.replace(target)
+        except Exception as e:
+            print(f"{RED}Download failed ({e}).{RESET} ", end="")
+            return False
+
+        if str(dest_dir) not in os.environ.get("PATH", "").split(os.pathsep):
+            os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + str(dest_dir)
+            print(f"(installed to {dest_dir}; add it to your PATH) ", end="")
+        return True
     
     @staticmethod
-    def install_dependencies(missing: List[str]) -> None:
-        """Install missing dependencies."""
+    def install_dependencies(missing: List[str], exit_on_failure: bool = True) -> bool:
+        """Install missing dependencies. Returns True when everything got installed."""
         pm, pm_install, needs_sudo, is_arch = DependencyManager.detect_package_manager()
+        prefix = DependencyManager.privilege_prefix()
         
-        if not pm:
+        if not pm and missing != ["dovi_tool"]:
             print(f"{RED}Unsupported system.{RESET} Please install dependencies manually:")
             for dep in missing:
                 print(f"  - {dep}")
-            sys.exit(1)
+            if exit_on_failure:
+                sys.exit(1)
+            return False
+
+        if pm and pm != "brew" and prefix is None:
+            print(f"{RED}Installing packages needs root.{RESET}")
+            print("Run dovi_convert as root (default in a Proxmox LXC) or install sudo.")
+            if exit_on_failure:
+                sys.exit(1)
+            return False
         
         if needs_sudo:
             print()
             print(f"{MAGENTA}Note: Installation requires administrator privileges.{RESET}")
             print("You may be prompted for your password.")
             print()
+
+        # Fresh LXC/Debian templates have no package lists yet
+        if pm == "apt" and any(cmd != "dovi_tool" for cmd in missing):
+            DependencyManager._apt_update(prefix or [])
         
         installed = []
         failed = []
@@ -609,24 +811,33 @@ class DependencyManager:
         
         total = len(missing)
         for idx, cmd in enumerate(missing, 1):
-            pkg = DependencyManager.get_pkg_name(cmd, pm)
+            pkg = DependencyManager.get_pkg_name(cmd, pm) if pm else cmd
+            install_cmd = pm_install
             
             if pkg in already_installed:
-                continue
+                # e.g. mkvextract arrives with the mkvtoolnix package
+                if shutil.which(cmd):
+                    installed.append(cmd)
+                    continue
             
             print(f"[{idx}/{total}] Installing {cmd} ({pkg})... ", end="", flush=True)
             
-            if not DependencyManager.check_pkg_available(pkg, pm):
-                # Try brew fallback for dovi_tool on Linux
-                if cmd == "dovi_tool" and pm != "brew" and shutil.which("brew"):
+            if not pm or not DependencyManager.check_pkg_available(pkg, pm):
+                if cmd == "dovi_tool":
+                    # 1) Homebrew, if present  2) static binary from GitHub releases
                     brew_pkg = DependencyManager.get_pkg_name(cmd, "brew")
-                    if DependencyManager.check_pkg_available(brew_pkg, "brew"):
+                    if pm != "brew" and shutil.which("brew") and DependencyManager.check_pkg_available(brew_pkg, "brew"):
                         print("(via Homebrew) ", end="", flush=True)
-                        pm_install = "brew install"
+                        install_cmd = "brew install"
                         pkg = brew_pkg
                     else:
-                        print(f"{MAGENTA}Not in repos.{RESET}")
-                        manual.append(cmd)
+                        print("(from GitHub releases) ", end="", flush=True)
+                        if DependencyManager.install_dovi_tool_from_github() and shutil.which("dovi_tool"):
+                            print(f"{GREEN}Done.{RESET}")
+                            installed.append(cmd)
+                        else:
+                            print(f"{RED}Failed.{RESET}")
+                            manual.append(cmd)
                         continue
                 else:
                     print(f"{MAGENTA}Not in repos.{RESET}")
@@ -635,9 +846,9 @@ class DependencyManager:
             
             try:
                 result = subprocess.run(
-                    pm_install.split() + [pkg],
+                    install_cmd.split() + [pkg],
                     capture_output=True,
-                    timeout=300
+                    timeout=900
                 )
                 if result.returncode == 0:
                     print(f"{GREEN}Done.{RESET}")
@@ -671,21 +882,271 @@ class DependencyManager:
                     print("dovi_tool must be installed manually:")
                     if is_arch:
                         print("  AUR:    https://aur.archlinux.org/packages/dovi_tool-bin")
-                    print("  GitHub: https://github.com/quietvoid/dovi_tool")
-                    print()
-                    print("Tip: Install Homebrew (https://brew.sh) - a universal package manager.")
-                    print("     Once installed, dovi_convert will use it to install dovi_tool automatically.")
+                    print("  GitHub: https://github.com/quietvoid/dovi_tool/releases")
+                    print("          (download the *-unknown-linux-musl.tar.gz build and put")
+                    print("           the dovi_tool binary in /usr/local/bin)")
                 else:
                     print(f"{dep} must be installed manually using your package manager.")
             
             print()
             print("Please install, then run dovi_convert again.")
             print("---------------------------------------------------")
-            sys.exit(1)
+            if exit_on_failure:
+                sys.exit(1)
+            return False
         
         print("---------------------------------------------------")
         print(f"{GREEN}All dependencies installed successfully!{RESET}")
         print()
+        return True
+
+
+# =============================================================================
+# SYSTEM INFO
+# =============================================================================
+
+class SystemInfo:
+    """Describes the machine dovi_convert runs on (used by `setup`)."""
+
+    @staticmethod
+    def os_name() -> str:
+        try:
+            for line in Path("/etc/os-release").read_text().splitlines():
+                if line.startswith("PRETTY_NAME="):
+                    return line.split("=", 1)[1].strip().strip('"')
+        except Exception:
+            pass
+        return f"{platform.system()} {platform.release()}"
+
+    @staticmethod
+    def container_type() -> str:
+        """Return 'lxc', 'docker', other container name, or '' when not containerised."""
+        try:
+            result = subprocess.run(["systemd-detect-virt", "-c"], capture_output=True, text=True, timeout=5)
+            value = result.stdout.strip()
+            if value and value != "none":
+                return value
+        except Exception:
+            pass
+        try:
+            value = Path("/run/systemd/container").read_text().strip()
+            if value:
+                return value
+        except Exception:
+            pass
+        try:
+            env = Path("/proc/1/environ").read_bytes().split(b"\0")
+            for item in env:
+                if item.startswith(b"container="):
+                    return item.split(b"=", 1)[1].decode(errors="replace")
+        except Exception:
+            pass
+        if Path("/.dockerenv").exists():
+            return "docker"
+        return ""
+
+
+# =============================================================================
+# MEDIA LIBRARY (saved folders, discovery, status cache)
+# =============================================================================
+
+class MediaLibrary:
+    """Finds media folders on the system and remembers them in the config file."""
+
+    MEDIA_SUFFIXES = (".mkv",)
+
+    # ---- config -----------------------------------------------------------
+
+    @staticmethod
+    def load_config() -> Dict[str, Any]:
+        try:
+            data = json.loads(CONFIG_FILE.read_text())
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def save_config(data: Dict[str, Any]) -> None:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        tmp.replace(CONFIG_FILE)
+
+    @staticmethod
+    def saved_dirs() -> List[Path]:
+        """Saved media folders. DOVI_CONVERT_MEDIA_DIRS (':'-separated) overrides the config."""
+        env = os.environ.get("DOVI_CONVERT_MEDIA_DIRS", "").strip()
+        if env:
+            return [Path(p) for p in env.split(os.pathsep) if p.strip()]
+        dirs = MediaLibrary.load_config().get("media_dirs", [])
+        return [Path(d) for d in dirs if isinstance(d, str)]
+
+    @staticmethod
+    def save_dirs(dirs: List[Path]) -> None:
+        data = MediaLibrary.load_config()
+        data["media_dirs"] = [str(Path(d).resolve()) for d in dirs]
+        MediaLibrary.save_config(data)
+
+    # ---- walking ----------------------------------------------------------
+
+    @staticmethod
+    def is_media_file(name: str) -> bool:
+        return name.lower().endswith(MediaLibrary.MEDIA_SUFFIXES) and not name.startswith("._")
+
+    @staticmethod
+    def _prune(dirnames: List[str]) -> None:
+        dirnames[:] = [
+            d for d in dirnames
+            if not d.startswith(".") and d not in SKIP_DIR_NAMES
+        ]
+
+    @staticmethod
+    def iter_media_files(root: Path, max_depth: Optional[int] = None) -> Iterator[Path]:
+        """Yield MKV files below root (hidden and system folders skipped)."""
+        root_str = str(root)
+        base_depth = root_str.rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, filenames in os.walk(root_str, onerror=lambda e: None):
+            MediaLibrary._prune(dirnames)
+            if max_depth is not None and dirpath.count(os.sep) - base_depth >= max_depth:
+                dirnames[:] = []
+            for name in filenames:
+                if MediaLibrary.is_media_file(name):
+                    yield Path(dirpath) / name
+
+    @staticmethod
+    def default_roots() -> List[Path]:
+        """Existing, de-duplicated search roots."""
+        roots: List[Path] = []
+        seen = set()
+        for r in MEDIA_SEARCH_ROOTS:
+            p = Path(r)
+            try:
+                if not p.is_dir():
+                    continue
+                resolved = p.resolve()
+            except OSError:
+                continue
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            roots.append(p)
+        return roots
+
+    @staticmethod
+    def discover(roots: List[Path], show_progress: bool = True) -> List[Tuple[Path, int, int]]:
+        """Find folders that hold MKV files.
+
+        Files are grouped per top-level folder below each search root, and each group is
+        reported as the deepest folder that still contains all of its files. So
+        /mnt/media/Movies/... and /mnt/media/TV/... become one library: /mnt/media.
+        Returns [(folder, file_count, total_bytes)] sorted by path.
+        """
+        groups: Dict[Path, Dict[str, Any]] = {}
+        dirs_seen = 0
+        tty = show_progress and sys.stdout.isatty()
+
+        for root in roots:
+            root_str = str(root)
+            base_depth = root_str.rstrip(os.sep).count(os.sep)
+            for dirpath, dirnames, filenames in os.walk(root_str, onerror=lambda e: None):
+                MediaLibrary._prune(dirnames)
+                if dirpath.count(os.sep) - base_depth >= DISCOVERY_MAX_DEPTH:
+                    dirnames[:] = []
+                dirs_seen += 1
+                if tty and dirs_seen % 250 == 0:
+                    print(f"\r\033[K  {dirs_seen} folders checked...", end="", flush=True)
+
+                media = [n for n in filenames if MediaLibrary.is_media_file(n)]
+                if not media:
+                    continue
+                rel_parts = Path(dirpath).relative_to(root).parts
+                key = root / rel_parts[0] if rel_parts else root
+                group = groups.setdefault(key, {"dirs": [], "count": 0, "size": 0})
+                group["dirs"].append(dirpath)
+                group["count"] += len(media)
+                for n in media:
+                    try:
+                        group["size"] += os.stat(os.path.join(dirpath, n)).st_size
+                    except OSError:
+                        pass
+
+        if tty:
+            print("\r\033[K", end="", flush=True)
+
+        result = []
+        for group in groups.values():
+            folder = Path(os.path.commonpath(group["dirs"]))
+            result.append((folder, group["count"], group["size"]))
+        return sorted(result, key=lambda r: str(r[0]))
+
+
+# =============================================================================
+# STATUS CACHE
+# =============================================================================
+
+class StatusCache:
+    """Remembers the DV classification of each file (keyed by path, size and mtime)."""
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self.entries: Dict[str, Dict[str, Any]] = {}
+        self.dirty = False
+        if enabled:
+            try:
+                data = json.loads(STATUS_CACHE_FILE.read_text())
+                if isinstance(data, dict) and data.get("version") == 1:
+                    self.entries = data.get("files", {})
+            except Exception:
+                pass
+
+    def get(self, path: Path, st: os.stat_result) -> Optional[str]:
+        entry = self.entries.get(str(path))
+        if entry and entry.get("size") == st.st_size and entry.get("mtime") == int(st.st_mtime):
+            return entry.get("category")
+        return None
+
+    def put(self, path: Path, st: os.stat_result, category: str) -> None:
+        self.entries[str(path)] = {"size": st.st_size, "mtime": int(st.st_mtime), "category": category}
+        self.dirty = True
+
+    def save(self, keep_paths: Optional[set] = None) -> None:
+        """Write the cache. Entries for files that vanished below the scanned folders are dropped."""
+        if not self.dirty:
+            return
+        try:
+            if keep_paths is not None:
+                self.entries = {
+                    p: e for p, e in self.entries.items()
+                    if p in keep_paths or Path(p).exists()
+                }
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = STATUS_CACHE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"version": 1, "files": self.entries}))
+            tmp.replace(STATUS_CACHE_FILE)
+            self.dirty = False
+        except Exception:
+            pass
+
+class StatusHistory:
+    """Last status result per set of folders (for the 'since last check' line)."""
+
+    FILE = CACHE_DIR / "status_history.json"
+
+    @staticmethod
+    def load() -> Dict[str, Dict[str, int]]:
+        try:
+            data = json.loads(StatusHistory.FILE.read_text())
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def save(data: Dict[str, Dict[str, int]]) -> None:
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            StatusHistory.FILE.write_text(json.dumps(data, indent=2))
+        except Exception:
+            pass
 
 
 # =============================================================================
@@ -910,6 +1371,31 @@ class MediaToolWrapper:
         return info
 
     
+    def get_hdr_category(self, filepath: Path) -> str:
+        """Fast format check (MediaInfo only, no RPU analysis).
+
+        Returns one of: 'p7', 'p8', 'dv_other', 'hdr', 'sdr', 'error'.
+        """
+        try:
+            result = subprocess.run(
+                ["mediainfo", "--Output=JSON", str(filepath)],
+                capture_output=True, text=True, timeout=300
+            )
+            if result.returncode != 0 or not result.stdout.strip():
+                return "error"
+            mi_json = json.loads(result.stdout)
+        except Exception as e:
+            if self.debug_mode:
+                self.log(f"get_hdr_category failed for {filepath}: {e}")
+            return "error"
+
+        for track in mi_json.get("media", {}).get("track", []):
+            if track.get("@type") == "Video":
+                mi = " ".join(str(track.get(k, "") or "") for k in ("HDR_Format", "HDR_Format_Profile", "CodecID",
+                                                                   "HDR_Format_Compatibility"))
+                return classify_hdr_string(mi)
+        return "error"
+
     def get_bl_peak(self, filepath: Path) -> tuple[int, bool]:
         """Get base layer peak brightness (MaxCLL) in nits. Returns (value, is_default)."""
         try:
@@ -1010,6 +1496,8 @@ class HelpText:
         print(f"{BLUE}{BOLD}dovi_convert v{VERSION}{RESET}")
         print()
         print(f"{BOLD}Commands:{RESET}")
+        print("  setup [dir]           Check system, install tools, find media folders.")
+        print("  status [dir]          Show how much of your library is converted.")
         print("  scan [path]           Scan file(s) or directory.")
         print("  inspect [file]        Full RPU structure inspection.")
         print("  convert [file|dir]    Convert files or directories.")
@@ -1080,6 +1568,34 @@ class HelpText:
 
 {BOLD}COMMANDS{RESET}
 
+  {BOLD}setup [dir] [dir2] ...{RESET}
+       First-time setup, made for Proxmox LXC / Debian / Ubuntu, but works anywhere.
+       1. Shows the system (OS, container type, CPU) and which tools are installed.
+       2. Installs missing tools (ffmpeg, mkvtoolnix, mediainfo via the package
+          manager; dovi_tool from its GitHub releases if no package exists).
+          Runs apt-get update first and works as root without sudo.
+       3. Searches {', '.join(MEDIA_SEARCH_ROOTS)}
+          for folders with MKV files and saves the ones you pick, so you
+          never have to type the paths again (see --library and status).
+          Pass folders to save exactly those instead of searching.
+       Saved to: {BLUE}~/.config/dovi_convert/config.json{RESET}
+       Override: DOVI_CONVERT_MEDIA_DIRS=/a:/b (colon separated).
+
+       Options:
+          {BOLD}-y, --yes{RESET}                 Install and save everything without asking.
+          {BOLD}--skip-install{RESET}            Only check, don't install anything.
+
+  {BOLD}status [dir] [dir2] ...{RESET}
+       Shows how many percent of your Dolby Vision files are converted:
+       Profile 8.1 files / (Profile 7 + Profile 8.1 files), plus a breakdown
+       per folder and the change since the last check.
+       Uses the saved media folders when no folder is given. Only reads the
+       format with MediaInfo, so it is fast; results are cached per file.
+
+       Options:
+          {BOLD}-v, --verbose{RESET}             List the files that are still Profile 7.
+          {BOLD}--refresh{RESET}                 Ignore the cache and re-read every file.
+
   {BOLD}scan [path] [path2] ...{RESET}
        Scan files or directories to identify format and conversion candidates.
        Detects HDR formats and analyzes Profile 7 files for FEL complexity.
@@ -1089,6 +1605,7 @@ class HelpText:
        Options:
           {BOLD}-r, --recursive [depth]{RESET}   Scan subdirectories. Default depth: 5.
           {BOLD}--candidates{RESET}              Show only conversion candidates (Profile 7).
+          {BOLD}-L, --library{RESET}             Scan the saved media folders (see setup).
 
   {BOLD}convert [file|dir] [file2|dir2] ...{RESET}
        Converts file(s) or directory contents to Profile 8.1.
@@ -1110,6 +1627,7 @@ class HelpText:
 
        Additional options for directories:
           {BOLD}-r, --recursive [depth]{RESET}   Scan subdirectories. Default depth: 5.
+          {BOLD}-L, --library{RESET}             Convert the saved media folders (see setup).
           {BOLD}-y, --yes{RESET}                 Skip prompts, skip Simple FEL files.
           {BOLD}-v, --verbose{RESET}             Show detailed per-file output (default is compact).
           {BOLD}--include-simple{RESET}          Allow auto-conversion of Simple FEL in Auto-Yes mode.
@@ -3270,6 +3788,325 @@ class DoviConvertApp:
 
         return 0
 
+    # =========================================================================
+    # MEDIA LIBRARY: setup + status
+    # =========================================================================
+
+    def resolve_library_dirs(self, explicit: Optional[List[Path]] = None) -> List[Path]:
+        """Folders to work on: explicit paths, else saved folders, else auto-discovered ones."""
+        if explicit:
+            return explicit
+
+        saved = MediaLibrary.saved_dirs()
+        existing = [d for d in saved if d.is_dir()]
+        for d in saved:
+            if d not in existing:
+                print(f"{MAGENTA}Saved media folder not found (not mounted?): {d}{RESET}")
+        if existing:
+            return existing
+
+        print(f"{MAGENTA}No media folders saved yet. Searching the usual places...{RESET}")
+        found = MediaLibrary.discover(MediaLibrary.default_roots())
+        if found:
+            print(f"Found {len(found)} folder(s) with MKV files. "
+                  f"Run '{BOLD}dovi_convert setup{RESET}' to save them for next time.")
+        return [f[0] for f in found]
+
+    def cmd_setup(self, search_dirs: List[Path], skip_install: bool = False) -> int:
+        """Check the system, install what's missing and find media folders."""
+        auto_yes = self.config.auto_yes
+
+        def ask(question: str, default_yes: bool = True) -> bool:
+            if auto_yes:
+                return True
+            suffix = "(Y/n)" if default_yes else "(y/N)"
+            try:
+                reply = input(f"{question} {suffix} ").strip().lower()
+            except EOFError:
+                return default_yes
+            if not reply:
+                return default_yes
+            return reply in ("y", "yes", "j", "ja")
+
+        print()
+        print(f"{BLUE}{BOLD}dovi_convert setup{RESET}")
+        print("=" * 60)
+
+        # ---- 1. System ------------------------------------------------------
+        container = SystemInfo.container_type()
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+        print(f"{BOLD}System{RESET}")
+        print(f"  OS:         {SystemInfo.os_name()}")
+        print(f"  Container:  {container.upper() if container else 'none detected'}")
+        print(f"  CPU:        {platform.machine()}")
+        print(f"  Python:     {platform.python_version()}")
+        print(f"  User:       {'root' if is_root else os.environ.get('USER', '?')}")
+        print()
+
+        # ---- 2. Dependencies ------------------------------------------------
+        print(f"{BOLD}Tools{RESET}")
+        for cmd in DEP_MAP:
+            if shutil.which(cmd):
+                version = DependencyManager.get_tool_version(cmd)
+                print(f"  {GREEN}✓{RESET} {cmd:<12} {version}")
+            else:
+                print(f"  {RED}✗{RESET} {cmd:<12} {RED}missing{RESET}")
+        print()
+
+        deps_ok = True
+        missing = DependencyManager.find_missing()
+        if missing:
+            if skip_install:
+                print(f"{MAGENTA}Missing tools were not installed (--skip-install).{RESET}")
+                deps_ok = False
+            elif ask(f"Install missing tools ({', '.join(missing)}) now?"):
+                deps_ok = DependencyManager.install_dependencies(missing, exit_on_failure=False)
+            else:
+                deps_ok = False
+            print()
+        else:
+            print(f"{GREEN}All required tools are installed.{RESET}")
+            print()
+
+        # ---- 3. Command on PATH ---------------------------------------------
+        script = Path(sys.argv[0]).resolve()
+        if not shutil.which("dovi_convert") and script.is_file() and script.suffix == ".py":
+            target = Path("/usr/local/bin/dovi_convert")
+            if is_root and ask(f"Install this script as '{target}' so you can just type 'dovi_convert'?"):
+                try:
+                    shutil.copy2(script, target)
+                    target.chmod(0o755)
+                    print(f"{GREEN}Installed {target}{RESET}")
+                except Exception as e:
+                    print(f"{RED}Could not install to {target}: {e}{RESET}")
+                print()
+
+        # ---- 4. Media folders -----------------------------------------------
+        print(f"{BOLD}Media folders{RESET}")
+        saved = MediaLibrary.saved_dirs()
+        if saved:
+            print("  Currently saved:")
+            for d in saved:
+                state = "" if d.is_dir() else f"  {RED}(not found){RESET}"
+                print(f"    {d}{state}")
+            print()
+
+        if search_dirs:
+            # The user told us where the media is: save exactly those folders
+            valid = [d.resolve() for d in search_dirs if d.is_dir()]
+            for d in search_dirs:
+                if d not in valid:
+                    print(f"  {RED}Not a folder: {d}{RESET}")
+            if not valid:
+                return 1
+            for d in valid:
+                count = sum(1 for _ in MediaLibrary.iter_media_files(d))
+                print(f"  {d}  ({count} MKV files)")
+            chosen = valid
+        else:
+            roots = MediaLibrary.default_roots()
+            print(f"  Searching for MKV files in: {', '.join(str(r) for r in roots) or '(nothing to search)'}")
+            found = MediaLibrary.discover(roots)
+            if not found:
+                print(f"  {MAGENTA}No MKV files found.{RESET}")
+                if container == "lxc":
+                    print("  Tip: in an LXC the media share has to be mounted into the container first,")
+                    print("       e.g. on the Proxmox host:  pct set <CTID> -mp0 /path/on/host,mp=/mnt/media")
+                print("  You can also point setup at the folder: dovi_convert setup /path/to/media")
+                print()
+                return 0 if deps_ok else 1
+
+            print()
+            for idx, (folder, count, size) in enumerate(found, 1):
+                print(f"  [{idx}] {folder}  ({count} MKV files, {human_size_gb(size)})")
+            print()
+
+            if auto_yes:
+                chosen = [f[0] for f in found]
+            else:
+                try:
+                    reply = input("Save which folders? Enter = all, numbers like 1,3, or 'n' for none: ").strip().lower()
+                except EOFError:
+                    reply = ""
+                if reply in ("n", "no", "nei", "none"):
+                    chosen = []
+                elif not reply or reply in ("a", "all", "alle"):
+                    chosen = [f[0] for f in found]
+                else:
+                    chosen = []
+                    for part in re.split(r"[,\s]+", reply):
+                        if part.isdigit() and 1 <= int(part) <= len(found):
+                            chosen.append(found[int(part) - 1][0])
+
+        if chosen:
+            MediaLibrary.save_dirs(chosen)
+            print(f"{GREEN}Saved {len(chosen)} media folder(s) to {CONFIG_FILE}{RESET}")
+        else:
+            print("No folders saved.")
+        print()
+
+        print(f"{BOLD}Next steps{RESET}")
+        print("  dovi_convert status                      How much is converted already")
+        print("  dovi_convert scan --library --candidates Which files can be converted")
+        print("  dovi_convert convert --library           Convert everything that is safe")
+        print()
+        return 0 if deps_ok else 1
+
+    def cmd_status(self, dirs: List[Path], verbose: bool = False, refresh: bool = False) -> int:
+        """Show how much of the Dolby Vision library is already Profile 8.1."""
+        if not dirs:
+            print("No media folders to check. Run 'dovi_convert setup' or pass a folder.")
+            return 1
+
+        # Collect files (overlapping folders are counted once)
+        files: List[Tuple[Path, Path]] = []  # (library_dir, file)
+        seen = set()
+        for lib in dirs:
+            for f in MediaLibrary.iter_media_files(lib):
+                key = str(f)
+                if key not in seen:
+                    seen.add(key)
+                    files.append((lib, f))
+
+        print(f"{BLUE}Checking {len(files)} MKV file(s) in {len(dirs)} folder(s)...{RESET}")
+        if not files:
+            return 0
+
+        cache = StatusCache(enabled=True)
+        tty = sys.stdout.isatty()
+        counts: Dict[str, int] = {k: 0 for k in ("p7", "p8", "dv_other", "hdr", "sdr", "error")}
+        sizes: Dict[str, int] = {k: 0 for k in counts}
+        by_group: Dict[Path, Dict[str, int]] = {}
+        p7_files: List[Path] = []
+        error_files: List[Path] = []
+        converted_by_tool = 0
+        cached_hits = 0
+
+        try:
+            for idx, (lib, f) in enumerate(files, 1):
+                if self.abort_requested:
+                    break
+                try:
+                    st = f.stat()
+                except OSError:
+                    continue
+                category = None if refresh else cache.get(f, st)
+                if category is None:
+                    if tty:
+                        name = truncate_middle(f.name, 50)
+                        print(f"\r\033[K  [{idx}/{len(files)}] {name}", end="", flush=True)
+                    category = self.media.get_hdr_category(f)
+                    if category != "error":
+                        cache.put(f, st, category)
+                else:
+                    cached_hits += 1
+
+                counts[category] += 1
+                sizes[category] += st.st_size
+                if category == "p7":
+                    p7_files.append(f)
+                elif category == "error":
+                    error_files.append(f)
+                elif category == "p8":
+                    if (f.with_suffix(".mkv.bak.dovi_convert").exists()
+                            or (f.parent / (f.stem + BackupManager.ARCHIVE_EXTENSION)).exists()):
+                        converted_by_tool += 1
+
+                # Breakdown: per saved folder, or per first-level subfolder when only one
+                if len(dirs) > 1:
+                    group_key = lib
+                else:
+                    rel = f.relative_to(lib).parts
+                    group_key = lib / rel[0] if len(rel) > 1 else lib
+                g = by_group.setdefault(group_key, {"p7": 0, "p8": 0})
+                if category in g:
+                    g[category] += 1
+        finally:
+            if tty:
+                print("\r\033[K", end="", flush=True)
+            cache.save(keep_paths=seen)
+
+        dv_total = counts["p7"] + counts["p8"]
+        print()
+        print("=" * 64)
+        print(f"{BOLD}DOLBY VISION CONVERSION STATUS{RESET}")
+        print("=" * 64)
+        for d in dirs:
+            print(f"  {d}")
+        print()
+
+        if dv_total == 0:
+            print("No Dolby Vision Profile 7 or 8 files found.")
+        else:
+            pct = counts["p8"] / dv_total * 100
+            color = GREEN if pct >= 99.95 else (YELLOW if pct >= 50 else RED)
+            print(f"  {BOLD}Converted:{RESET} {color}{progress_bar(counts['p8'] / dv_total)} {pct:5.1f} %{RESET}")
+            print(f"             {counts['p8']} of {dv_total} Dolby Vision files are Profile 8.1")
+        print()
+
+        rows = [
+            ("Profile 8.1 (done)", "p8", GREEN),
+            ("Profile 7 (not converted)", "p7", RED),
+            ("Other Dolby Vision (P5...)", "dv_other", DEFAULT),
+            ("HDR10 / HDR10+ / HLG", "hdr", DEFAULT),
+            ("SDR", "sdr", DEFAULT),
+            ("Could not be read", "error", MAGENTA),
+        ]
+        for label, key, color in rows:
+            if counts[key] == 0 and key in ("dv_other", "error"):
+                continue
+            extra = ""
+            if key == "p8" and converted_by_tool:
+                extra = f"  ({converted_by_tool} with dovi_convert backup next to it)"
+            if key == "p7" and counts[key]:
+                extra = f"  ({human_size_gb(sizes[key])})"
+            print(f"  {color}{label:<28}{RESET} {counts[key]:>6}{extra}")
+
+        if len(by_group) > 1 and dv_total:
+            print()
+            print(f"{BOLD}  Per folder{RESET}")
+            for group_key in sorted(by_group, key=str):
+                g = by_group[group_key]
+                total = g["p7"] + g["p8"]
+                if total == 0:
+                    continue
+                gpct = g["p8"] / total * 100
+                print(f"  {progress_bar(g['p8'] / total, 20)} {gpct:5.1f} %  {g['p8']:>4}/{total:<4} {group_key}")
+
+        # Trend since the previous status run
+        history = StatusHistory.load()
+        dirs_key = "|".join(sorted(str(d) for d in dirs))
+        previous = history.get(dirs_key)
+        if previous and dv_total and not self.abort_requested:
+            delta = counts["p8"] - previous.get("p8", 0)
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(previous.get("time", 0)))
+            if delta:
+                print(f"\n  Since last check ({when}): {'+' if delta > 0 else ''}{delta} Profile 8.1 file(s)")
+        if not self.abort_requested:
+            history[dirs_key] = {"time": int(time.time()), "p7": counts["p7"], "p8": counts["p8"]}
+            StatusHistory.save(history)
+
+        if verbose and p7_files:
+            print()
+            print(f"{BOLD}  Not converted yet (Profile 7){RESET}")
+            for f in p7_files:
+                print(f"    {f}")
+        if verbose and error_files:
+            print()
+            print(f"{BOLD}  Could not be read{RESET}")
+            for f in error_files:
+                print(f"    {f}")
+
+        print()
+        if counts["p7"]:
+            print(f"  Note: some Profile 7 files are 'Complex FEL' and are skipped on purpose.")
+            print(f"  Next: {BOLD}dovi_convert scan --library --candidates{RESET}"
+                  f"{'' if verbose else '   (or status -v to list the files)'}")
+        if cached_hits:
+            print(f"  {cached_hits} file(s) taken from cache (use --refresh to re-read all).")
+        print()
+        return 0
+
     def cmd_cleanup(self, recursive: bool = False) -> None:
         """Clean up backup files."""
         if recursive:
@@ -3636,7 +4473,8 @@ class DoviConvertApp:
 # Valid flags per command - derived from FLAGS registry
 COMMAND_FLAGS = {
     cmd: {f.field for f in FLAGS if cmd in f.commands}
-    for cmd in ["convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore"]
+    for cmd in ["convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore",
+                "setup", "status"]
 }
 COMMAND_FLAGS["help"] = set()  # help takes no flags
 
@@ -3740,6 +4578,20 @@ def parse_args(argv: List[str]) -> ParsedArgs:
     return parsed
 
 
+def apply_library(app: 'DoviConvertApp', parsed: ParsedArgs) -> bool:
+    """--library: add the saved media folders as recursive directory inputs."""
+    dirs = app.resolve_library_dirs()
+    if not dirs:
+        print(f"{RED}Error: No media folders found. Run 'dovi_convert setup' first.{RESET}")
+        return False
+    parsed.directories.extend(d for d in dirs if d not in parsed.directories)
+    if not parsed.recursive:
+        parsed.recursive = True
+        parsed.recursive_depth = LIBRARY_RECURSIVE_DEPTH
+    print(f"{BLUE}Using media folders: {', '.join(str(d) for d in dirs)}{RESET}")
+    return True
+
+
 def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
     """Route to appropriate command handler. Returns exit code."""
     
@@ -3824,7 +4676,20 @@ def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
         HelpText.print_help()
         return 0
     
+    elif parsed.command == "setup":
+        return app.cmd_setup(parsed.directories + [p for p in parsed.files], parsed.skip_install)
+
+    elif parsed.command == "status":
+        for p in parsed.files:
+            print(f"{RED}Error: '{p}' is not a folder.{RESET}")
+            return 1
+        dirs = app.resolve_library_dirs(parsed.directories)
+        return app.cmd_status(dirs, verbose=parsed.verbose, refresh=parsed.refresh)
+
     elif parsed.command == "scan":
+        if parsed.library:
+            if not apply_library(app, parsed):
+                return 1
         inputs = parsed.files + parsed.directories
         files = app.collect_inputs(
             [str(p) for p in inputs] if inputs else [],
@@ -3838,6 +4703,9 @@ def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
         return 0
     
     elif parsed.command == "convert":
+        if parsed.library:
+            if not apply_library(app, parsed):
+                return 1
         if not (parsed.files or parsed.directories):
             print("Usage: dovi_convert convert [file|dir] ...")
             return 1
@@ -3956,10 +4824,22 @@ def main() -> None:
         print(f"{RED}Error: Ghost directory detected.{RESET} Please 'cd .' or restart terminal.")
         sys.exit(1)
     
+    # Parse arguments first, so the dependency check can depend on the command
+    parsed = parse_args(sys.argv)
+
     # Pre-flight: Dependency check
-    missing = DependencyManager.find_missing()
+    # - setup handles dependencies itself
+    # - status only needs mediainfo
+    # - help/usage/update-check need nothing
+    if parsed.command in ("setup", "help", "", "update-check"):
+        missing = []
+    elif parsed.command == "status":
+        missing = DependencyManager.find_missing(DependencyManager.STATUS_DEPS)
+    else:
+        missing = DependencyManager.find_missing()
     if missing:
         print(f"{RED}Missing dependencies:{RESET} {' '.join(missing)}")
+        print(f"Tip: '{BOLD}dovi_convert setup{RESET}' checks and installs everything in one go.")
         print()
         try:
             reply = input("Would you like to install them automatically? (y/N) ").strip().lower()
@@ -3991,9 +4871,6 @@ def main() -> None:
                 print("Tip: Install Homebrew (https://brew.sh) - a universal package manager.")
                 print("     Once installed, dovi_convert will use it to install dependencies automatically.")
             sys.exit(1)
-    
-    # Parse arguments
-    parsed = parse_args(sys.argv)
     
     # Create app with config
     config = Config(debug_mode=parsed.debug)
