@@ -99,6 +99,9 @@ AUTO_SETTLE_MINUTES = 30          # skip files modified more recently than this
 AUTO_LOCK_FILE = CACHE_DIR / "auto.lock"
 SCHEDULE_UNIT = "dovi_convert-auto"
 
+# Extra free space kept on top of the estimate before converting
+FREE_SPACE_MARGIN = 512 * 1024 * 1024
+
 # dovi_tool GitHub releases (used when no package manager provides it)
 DOVI_TOOL_RELEASE_API = "https://api.github.com/repos/quietvoid/dovi_tool/releases/latest"
 
@@ -3100,6 +3103,43 @@ class DoviConvertApp:
         return 0
 
     
+    def _check_free_space(self, filepath: Path) -> Optional[str]:
+        """Return a message if the file systems involved lack room for this conversion.
+
+        Conversion writes the video stream (HEVC, at most the file size) to the temp
+        dir or source folder, and the new MKV (about the file size) to the source folder,
+        then to --output if given. The original stays as backup unless --delete.
+        """
+        try:
+            size = filepath.stat().st_size
+        except OSError:
+            return None
+        hevc_dir = self.config.temp_dir or filepath.parent
+        needs: Dict[int, Tuple[Path, int]] = {}
+
+        def add(folder: Path, amount: int) -> None:
+            try:
+                dev = folder.stat().st_dev
+            except OSError:
+                return
+            prev = needs.get(dev, (folder, 0))
+            needs[dev] = (prev[0], prev[1] + amount)
+
+        add(hevc_dir, size)
+        add(filepath.parent, int(size * 1.05))
+        if self.config.output_dir:
+            add(self.config.output_dir, int(size * 1.05))
+
+        for folder, amount in needs.values():
+            try:
+                free = shutil.disk_usage(folder).free
+            except OSError:
+                continue
+            if free < amount + FREE_SPACE_MARGIN:
+                return (f"{folder} has {human_size_gb(free)} free, needs about "
+                        f"{human_size_gb(amount + FREE_SPACE_MARGIN)}.")
+        return None
+
     def cmd_convert(self, filepath: Path, mode: str = "manual", batch_source_dir: Optional[Path] = None) -> int:
         """Convert a single file. Returns 0=success, 1=error, 2=skip, 130=abort."""
 
@@ -3107,6 +3147,13 @@ class DoviConvertApp:
         res = self._convert_validate(filepath, mode)
         if res is not None:
             return res
+
+        # 1a. Free space check (a NAS that fills up mid-conversion leaves half-written files)
+        space_problem = self._check_free_space(filepath)
+        if space_problem:
+            self.last_fail_reason = "Not enough free space"
+            print(f"{RED}Skipping: not enough free space.{RESET} {space_problem}")
+            return 1
 
         # Only print Processing line in manual mode (batch mode already announces the file)
         if mode == "manual":
@@ -3423,6 +3470,8 @@ class DoviConvertApp:
             return f"Retry with {BOLD}--safe{RESET} flag"
         if "frame mismatch" in reason_lower:
             return f"Retry with {BOLD}--safe{RESET} flag"
+        if "free space" in reason_lower:
+            return f"Free up space, or use {BOLD}--temp{RESET} on another drive / {BOLD}--backup --delete{RESET}"
         if "disk" in reason_lower or "permission" in reason_lower:
             return None  # User must fix manually
         return f"Run with {BOLD}--debug{RESET} flag and check dovi_convert_debug.log"
