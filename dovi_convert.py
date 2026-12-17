@@ -39,6 +39,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -189,6 +190,10 @@ class ParsedArgs:
     json: bool = False                # status (machine-readable output)
     skip_install: bool = False        # setup (only check, don't install)
     schedule_time: Optional[str] = None  # schedule (HH:MM)
+    jellyfin_url: Optional[str] = None   # jellyfin
+    jellyfin_key: Optional[str] = None   # jellyfin
+    jellyfin_map: Optional[str] = None   # jellyfin (local=remote)
+    jellyfin_off: bool = False           # jellyfin
 
     # Path options
     temp_dir: Optional[Path] = None   # convert, batch, backup, restore
@@ -215,7 +220,7 @@ FLAGS = [
     # Global flag (applies to all commands)
     FlagDef("--debug", "debug",
             frozenset({"convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore",
-                       "setup", "status", "auto", "schedule"})),
+                       "setup", "status", "auto", "schedule", "jellyfin"})),
 
     # convert flags
     FlagDef("--force", "force", frozenset({"convert"}), short="-f"),
@@ -240,6 +245,12 @@ FLAGS = [
     # status only
     FlagDef("--refresh", "refresh", frozenset({"status", "scan", "convert"})),
     FlagDef("--json", "json", frozenset({"status"})),
+
+    # jellyfin only
+    FlagDef("--url", "jellyfin_url", frozenset({"jellyfin"}), takes_value=True),
+    FlagDef("--api-key", "jellyfin_key", frozenset({"jellyfin"}), takes_value=True),
+    FlagDef("--path-map", "jellyfin_map", frozenset({"jellyfin"}), takes_value=True),
+    FlagDef("--off", "jellyfin_off", frozenset({"jellyfin"})),
 
     # schedule only
     FlagDef("--time", "schedule_time", frozenset({"schedule"}), takes_value=True),
@@ -1246,6 +1257,96 @@ class StatusHistory:
 
 
 # =============================================================================
+# JELLYFIN
+# =============================================================================
+
+class Jellyfin:
+    """Tells a Jellyfin server about converted files, so they show up and play right away.
+
+    Settings come from the config file (`dovi_convert jellyfin --url ... --api-key ...`)
+    or the JELLYFIN_URL / JELLYFIN_API_KEY environment variables.
+    Optional path mapping for when Jellyfin sees the media at another path than this
+    machine does (e.g. /mnt/media here, /media in the Jellyfin container):
+    `--path-map /mnt/media=/media`.
+    """
+
+    @staticmethod
+    def settings() -> Dict[str, Any]:
+        cfg = MediaLibrary.load_config().get("jellyfin", {}) or {}
+        url = os.environ.get("JELLYFIN_URL") or cfg.get("url", "")
+        key = os.environ.get("JELLYFIN_API_KEY") or cfg.get("api_key", "")
+        return {"url": url.rstrip("/"), "api_key": key, "path_map": cfg.get("path_map", {})}
+
+    @staticmethod
+    def configured() -> bool:
+        s = Jellyfin.settings()
+        return bool(s["url"] and s["api_key"])
+
+    @staticmethod
+    def _request(method: str, path: str, body: Optional[Dict[str, Any]] = None,
+                 url: Optional[str] = None, api_key: Optional[str] = None) -> Tuple[int, Any]:
+        s = Jellyfin.settings()
+        base = (url or s["url"]).rstrip("/")
+        key = api_key or s["api_key"]
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(base + path, data=data, method=method, headers={
+            "Authorization": f'MediaBrowser Client="dovi_convert", Device="dovi_convert", '
+                             f'DeviceId="dovi_convert", Version="{VERSION}", Token="{key}"',
+            "Content-Type": "application/json",
+            "User-Agent": f"dovi_convert/{VERSION}",
+        })
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read()
+            try:
+                return resp.status, json.loads(raw) if raw else None
+            except ValueError:
+                return resp.status, None
+
+    @staticmethod
+    def test(url: Optional[str] = None, api_key: Optional[str] = None) -> Tuple[bool, str]:
+        """Check that the server answers and the key works. Returns (ok, message)."""
+        try:
+            _, info = Jellyfin._request("GET", "/System/Info", url=url, api_key=api_key)
+            name = (info or {}).get("ServerName", "Jellyfin")
+            version = (info or {}).get("Version", "?")
+            return True, f"{name} (Jellyfin {version})"
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                return False, "the API key was refused"
+            return False, f"HTTP {e.code}"
+        except Exception as e:
+            return False, f"no answer ({e.__class__.__name__}: {e})"
+
+    @staticmethod
+    def map_path(path: Path) -> str:
+        p = str(path)
+        for local, remote in sorted(Jellyfin.settings()["path_map"].items(), key=lambda kv: -len(kv[0])):
+            local = local.rstrip("/")
+            if p == local or p.startswith(local + "/"):
+                return remote.rstrip("/") + p[len(local):]
+        return p
+
+    @staticmethod
+    def notify(paths: List[Path]) -> None:
+        """Ask Jellyfin to re-read the converted files (falls back to a full library scan)."""
+        if not paths or not Jellyfin.configured():
+            return
+        print(f"Telling Jellyfin about {len(paths)} converted file(s)... ", end="", flush=True)
+        updates = [{"Path": Jellyfin.map_path(p), "UpdateType": "Modified"} for p in paths]
+        try:
+            Jellyfin._request("POST", "/Library/Media/Updated", {"Updates": updates})
+            print(f"{GREEN}Done.{RESET}")
+            return
+        except Exception:
+            pass
+        try:
+            Jellyfin._request("POST", "/Library/Refresh")
+            print(f"{GREEN}Done{RESET} (full library scan started).")
+        except Exception as e:
+            print(f"{MAGENTA}Failed ({e}). Jellyfin will pick the files up at its next scan.{RESET}")
+
+
+# =============================================================================
 # UPDATE CHECKER
 # =============================================================================
 
@@ -1596,6 +1697,7 @@ class HelpText:
         print("  status [dir]          Show how much of your library is converted.")
         print("  auto                  Convert all safe files in the saved folders (unattended).")
         print("  schedule [on|off]     Run 'auto' every night (systemd timer).")
+        print("  jellyfin              Connect Jellyfin so converted files show up at once.")
         print("  scan [path]           Scan file(s) or directory.")
         print("  inspect [file]        Full RPU structure inspection.")
         print("  convert [file|dir]    Convert files or directories.")
@@ -1707,6 +1809,21 @@ class HelpText:
           {BOLD}--delete{RESET}                  Delete the original after a successful conversion.
           {BOLD}--include-simple{RESET}          Also convert Simple FEL files.
           {BOLD}-t, --temp [path]{RESET}         Write temp files to a faster drive.
+
+  {BOLD}jellyfin{RESET}
+       Connects a Jellyfin server. After every run that converted files, Jellyfin is
+       told to re-read exactly those files (or does a library scan as a fallback),
+       so they show up and play as Dolby Vision right away. Without options it shows
+       and tests the connection. Backup files (.bak.dovi_convert, .dovi) are not
+       media files, so Jellyfin ignores them.
+
+       Options:
+          {BOLD}--url URL{RESET}                 e.g. http://192.168.1.20:8096
+          {BOLD}--api-key KEY{RESET}             From Jellyfin: Dashboard > API Keys.
+          {BOLD}--path-map LOCAL=JELLYFIN{RESET} When Jellyfin sees the files at another path,
+                                    e.g. /mnt/media=/media (comma separated for more).
+          {BOLD}--off{RESET}                     Remove the connection.
+       Environment: JELLYFIN_URL, JELLYFIN_API_KEY.
 
   {BOLD}schedule [on|off|show]{RESET}
        Runs 'auto' every night via a systemd timer ({SCHEDULE_UNIT}.timer).
@@ -2282,6 +2399,9 @@ class DoviConvertApp:
         self.backup_archives_created: List[Path] = []
 
         self._backup_archive_path: Optional[Path] = None
+
+        # Files converted in this run (for the Jellyfin library refresh)
+        self.converted_paths: List[Path] = []
 
         # FEL analysis cache (created on first use)
         self.scan_cache: Optional['ScanCache'] = None
@@ -3043,6 +3163,14 @@ class DoviConvertApp:
         else:
             print(f"\r\033[K[{total_steps}/{total_steps}] Verifying... {GREEN}Success!{RESET}")
         
+        # Step 4b: Playback compatibility (what Jellyfin/Plex/players look at)
+        playback_problem = self._verify_playback(filepath, temp_mkv)
+        if playback_problem:
+            self.last_fail_reason = f"Playback check failed: {playback_problem}"
+            print(f"{RED}Playback check failed:{RESET} {playback_problem}")
+            print("The original file was left untouched.")
+            return 1
+
         # Print metrics
         self.print_metrics(temp_mkv, frames_new or 0, start_time, orig_size)
         
@@ -3100,9 +3228,46 @@ class DoviConvertApp:
             self._backup_archive_path = None  # Reset for next conversion
 
         conv_hevc.unlink(missing_ok=True)
+        self.converted_paths.append(final_output_path)
         return 0
 
-    
+    def _track_summary(self, filepath: Path) -> Optional[Dict[str, int]]:
+        """Count tracks per type with mkvmerge (None if it can't be read)."""
+        try:
+            result = subprocess.run(["mkvmerge", "-J", str(filepath)], capture_output=True, text=True, timeout=120)
+            data = json.loads(result.stdout)
+        except Exception:
+            return None
+        counts: Dict[str, int] = {}
+        for track in data.get("tracks", []):
+            counts[track.get("type", "?")] = counts.get(track.get("type", "?"), 0) + 1
+        counts["chapters"] = sum(c.get("num_entries", 0) for c in data.get("chapters", []))
+        return counts
+
+    def _verify_playback(self, original: Path, converted: Path) -> Optional[str]:
+        """Check that the new file is what media servers expect. Returns a problem or None.
+
+        - The video is detected as Dolby Vision Profile 8.1 (or HDR10 in --hdr10 mode),
+          so Jellyfin/Plex show and play it as Dolby Vision, with HDR10 fallback.
+        - Every audio and subtitle track and the chapters are still there.
+        """
+        category = self.media.get_hdr_category(converted)
+        expected = "hdr" if self.config.hdr10_mode else "p8"
+        if category != expected:
+            wanted = "HDR10" if expected == "hdr" else "Dolby Vision Profile 8.1"
+            return f"new file is not detected as {wanted} (got: {category})"
+
+        before = self._track_summary(original)
+        after = self._track_summary(converted)
+        if before is None or after is None:
+            return None  # can't compare; frame check already passed
+        for kind in ("audio", "subtitles", "chapters"):
+            if after.get(kind, 0) < before.get(kind, 0):
+                return f"{kind} missing ({before.get(kind, 0)} before, {after.get(kind, 0)} after)"
+        if after.get("video", 0) < 1:
+            return "no video track in the new file"
+        return None
+
     def _check_free_space(self, filepath: Path) -> Optional[str]:
         """Return a message if the file systems involved lack room for this conversion.
 
@@ -4160,6 +4325,45 @@ class DoviConvertApp:
             print("No folders saved.")
         print()
 
+        # ---- 5. Jellyfin -----------------------------------------------------
+        print(f"{BOLD}Jellyfin{RESET}")
+        if Jellyfin.configured():
+            ok, msg = Jellyfin.test()
+            print(f"  {GREEN + '✓' if ok else RED + '✗'}{RESET} {Jellyfin.settings()['url']}  ({msg})")
+        elif auto_yes:
+            print("  Not connected (run 'dovi_convert jellyfin' to set it up).")
+        else:
+            try:
+                jf_url = input("  Jellyfin address, e.g. http://192.168.1.20:8096 (Enter to skip): ").strip()
+            except EOFError:
+                jf_url = ""
+            if jf_url:
+                if not re.match(r"^https?://", jf_url):
+                    jf_url = "http://" + jf_url
+                try:
+                    jf_key = input("  API key (Jellyfin: Dashboard > API Keys): ").strip()
+                except EOFError:
+                    jf_key = ""
+                ok, msg = Jellyfin.test(jf_url, jf_key) if jf_key else (False, "no API key")
+                if ok:
+                    data = MediaLibrary.load_config()
+                    entry = {"url": jf_url.rstrip("/"), "api_key": jf_key, "path_map": {}}
+                    for d in MediaLibrary.saved_dirs():
+                        try:
+                            remote = input(f"  Where does Jellyfin see {d}? (Enter = same path): ").strip()
+                        except EOFError:
+                            remote = ""
+                        if remote and remote.rstrip("/") != str(d):
+                            entry["path_map"][str(d)] = remote
+                    data["jellyfin"] = entry
+                    MediaLibrary.save_config(data)
+                    print(f"  {GREEN}✓ Connected to {msg}{RESET}")
+                else:
+                    print(f"  {RED}✗ Could not connect: {msg}.{RESET} Try later with 'dovi_convert jellyfin'.")
+            else:
+                print("  Skipped.")
+        print()
+
         print(f"{BOLD}Next steps{RESET}")
         print("  dovi_convert status                      How much is converted already")
         print("  dovi_convert scan --library --candidates Which files can be converted")
@@ -4419,6 +4623,69 @@ class DoviConvertApp:
                 fcntl.flock(lock_fh, fcntl.LOCK_UN)
             finally:
                 lock_fh.close()
+
+    def cmd_jellyfin(self, url: Optional[str], api_key: Optional[str], path_map: Optional[str], off: bool) -> int:
+        """Show, set, test or remove the Jellyfin connection."""
+        config = MediaLibrary.load_config()
+        current = config.get("jellyfin", {}) or {}
+
+        if off:
+            config.pop("jellyfin", None)
+            MediaLibrary.save_config(config)
+            print("Jellyfin connection removed.")
+            return 0
+
+        if url or api_key or path_map:
+            new = dict(current)
+            if url:
+                if not re.match(r"^https?://", url):
+                    print(f"{RED}Error: --url must start with http:// or https:// (e.g. http://192.168.1.20:8096){RESET}")
+                    return 1
+                new["url"] = url.rstrip("/")
+            if api_key:
+                new["api_key"] = api_key
+            if path_map:
+                mapping = dict(new.get("path_map", {}))
+                for pair in path_map.split(","):
+                    if "=" not in pair:
+                        print(f"{RED}Error: --path-map takes local=jellyfin, e.g. /mnt/media=/media{RESET}")
+                        return 1
+                    local, remote = pair.split("=", 1)
+                    mapping[local.strip().rstrip("/") or "/"] = remote.strip()
+                new["path_map"] = mapping
+            if new.get("url") and new.get("api_key"):
+                ok, msg = Jellyfin.test(new["url"], new["api_key"])
+                if not ok:
+                    print(f"{RED}Could not connect to {new['url']}: {msg}{RESET}")
+                    print("Nothing was saved.")
+                    return 1
+                print(f"{GREEN}Connected to {msg}.{RESET}")
+            config["jellyfin"] = new
+            MediaLibrary.save_config(config)
+            print(f"Saved to {CONFIG_FILE}")
+            if not (new.get("url") and new.get("api_key")):
+                print("Still needed: " + " and ".join(
+                    k for k, v in (("--url", new.get("url")), ("--api-key", new.get("api_key"))) if not v))
+            return 0
+
+        # Show
+        settings = Jellyfin.settings()
+        if not Jellyfin.configured():
+            print("Jellyfin is not connected.")
+            print()
+            print("Connect it so converted files show up and play right away:")
+            print("  1. In Jellyfin: Dashboard > API Keys > + (name it dovi_convert)")
+            print("  2. dovi_convert jellyfin --url http://<jellyfin-ip>:8096 --api-key <key>")
+            print("  3. If Jellyfin sees the media at another path (other container):")
+            print("     dovi_convert jellyfin --path-map /mnt/media=/media")
+            return 0
+        ok, msg = Jellyfin.test()
+        state = f"{GREEN}connected{RESET} to {msg}" if ok else f"{RED}not reachable{RESET}: {msg}"
+        print(f"Jellyfin: {settings['url']}  {state}")
+        for local, remote in settings["path_map"].items():
+            print(f"  Path map: {local} -> {remote}")
+        print("After each run, converted files are sent to Jellyfin to be re-read.")
+        return 0 if ok else 1
 
     def cmd_schedule(self, action: str, at_time: Optional[str], forward_flags: List[str]) -> int:
         """Install, remove or show a systemd timer that runs `dovi_convert auto` every night."""
@@ -4880,7 +5147,7 @@ class DoviConvertApp:
 COMMAND_FLAGS = {
     cmd: {f.field for f in FLAGS if cmd in f.commands}
     for cmd in ["convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore",
-                "setup", "status", "auto", "schedule"]
+                "setup", "status", "auto", "schedule", "jellyfin"]
 }
 COMMAND_FLAGS["help"] = set()  # help takes no flags
 
@@ -4942,8 +5209,8 @@ def parse_args(argv: List[str]) -> ParsedArgs:
                         setattr(parsed, flag.field, Path(value))
                     elif flag.field == "backup_source":
                         parsed.backup_source = value
-                    elif flag.field == "schedule_time":
-                        parsed.schedule_time = value
+                    elif flag.field in ("schedule_time", "jellyfin_url", "jellyfin_key", "jellyfin_map"):
+                        setattr(parsed, flag.field, value)
                     elif flag.field == "recursive":
                         parsed.recursive = True
                         try:
@@ -5105,6 +5372,9 @@ def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
     elif parsed.command == "auto":
         return app.cmd_auto(app.resolve_library_dirs(parsed.directories, discover=False))
 
+    elif parsed.command == "jellyfin":
+        return app.cmd_jellyfin(parsed.jellyfin_url, parsed.jellyfin_key, parsed.jellyfin_map, parsed.jellyfin_off)
+
     elif parsed.command == "schedule":
         action = parsed.files[0].name if parsed.files else ""
         forward = []
@@ -5263,7 +5533,7 @@ def main() -> None:
     # - setup handles dependencies itself
     # - status only needs mediainfo
     # - help/usage/update-check need nothing
-    if parsed.command in ("setup", "help", "", "update-check", "schedule"):
+    if parsed.command in ("setup", "help", "", "update-check", "schedule", "jellyfin"):
         missing = []
     elif parsed.command == "status":
         missing = DependencyManager.find_missing(DependencyManager.STATUS_DEPS)
@@ -5310,6 +5580,9 @@ def main() -> None:
     
     # Dispatch command
     exit_code = dispatch_command(app, parsed)
+
+    # Let Jellyfin know about converted files right away
+    Jellyfin.notify(app.converted_paths)
     
     # Trigger background update check on clean exit
     UpdateChecker.check_background()

@@ -153,6 +153,15 @@ dovi_convert schedule off
 
 For dashboards or Home Assistant: `dovi_convert status --json`.
 
+### Jellyfin
+
+```bash
+dovi_convert jellyfin --url http://192.168.1.20:8096 --api-key <key>   # Dashboard > API Keys
+dovi_convert jellyfin --path-map /mnt/media=/media                     # if Jellyfin sees another path
+```
+
+After every run that converted files, Jellyfin is told to re-read exactly those files, so they show up and play as Dolby Vision at once. Before a converted file replaces the original, it is also checked to be detected as Dolby Vision Profile 8.1 and to still have every audio track, subtitle and chapter; if not, the original stays untouched. Backup files (`.bak.dovi_convert`, `.dovi`) are not media files, so Jellyfin ignores them.
+
 ## Basic Usage
 
 ```bash
