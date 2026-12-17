@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Free space check:** Before each conversion, dovi_convert checks that the source folder (and `--temp` / `--output`) has room for the new file and the extracted video stream, and skips the file with a clear message if not, instead of failing halfway on a full NAS.
 - **Jellyfin:** `dovi_convert jellyfin --url ... --api-key ... [--path-map local=remote]` connects a Jellyfin server (also asked during `setup`). After a run, converted files are sent to Jellyfin (`/Library/Media/Updated`, with a full library scan as fallback), so they appear and play right away.
 - **Playback check:** Before the original is replaced, the new file must be detected as Dolby Vision Profile 8.1 (HDR10 with `--hdr10`) and keep every audio track, subtitle and chapter. Otherwise the conversion is marked failed and the original is left untouched.
+- **Web interface** (`dovi_convert web [--install]`): status ring, per-folder progress, running job with Stop, recent activity, system/tool/write-access card, and run settings (manual / nightly at a time / every 30 min, backup type, Simple FEL) that set up the schedule. Login with a key link, stored as an HttpOnly cookie. Standard library only.
+- **`schedule --every MIN`:** run `auto` every N minutes (picks up new files soon after they are copied in).
+- **Quieter logs:** spinners no longer animate when output is not a terminal (systemd journal, log files).
 - **`--library` / `-L`** for `scan` and `convert`: use the saved media folders (recursive) instead of typing paths.
 - **`install_lxc.sh`:** One-shot installer for Proxmox LXC containers (Debian/Ubuntu).
 - **Dependency installer:** Installs `dovi_tool` from its GitHub releases when no package exists (no Homebrew needed), works as root without `sudo`, and refreshes apt package lists first (fresh LXC templates have none).

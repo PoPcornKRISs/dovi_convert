@@ -153,6 +153,15 @@ dovi_convert schedule off
 
 For dashboards or Home Assistant: `dovi_convert status --json`.
 
+### Web interface
+
+```bash
+dovi_convert web --install     # systemd service on port 8090, starts at boot
+dovi_convert web --show-link   # print the login link again
+```
+
+Open the printed link (`http://<lxc-ip>:8090/?key=…`) once on each phone or PC. The page shows the percent converted, progress per folder, the running conversion with a Stop button, recent activity, tools and write access, and lets you choose when it runs (manual, every night at a set time, or every 30 minutes for new files), which backup to keep, and whether Simple FEL files are included. Saving sets up the schedule. Python standard library only, no extra packages. Without systemd: `dovi_convert web` runs it in the foreground.
+
 ### Jellyfin
 
 ```bash

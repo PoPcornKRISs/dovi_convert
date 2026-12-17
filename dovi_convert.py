@@ -26,6 +26,7 @@ DESCRIPTION:
 from __future__ import annotations
 
 from contextlib import contextmanager, redirect_stdout
+import http.server
 import json
 import math
 import os
@@ -99,6 +100,7 @@ LIBRARY_RECURSIVE_DEPTH = 10
 AUTO_SETTLE_MINUTES = 30          # skip files modified more recently than this
 AUTO_LOCK_FILE = CACHE_DIR / "auto.lock"
 SCHEDULE_UNIT = "dovi_convert-auto"
+WEB_DEFAULT_PORT = 8090
 
 # Extra free space kept on top of the estimate before converting
 FREE_SPACE_MARGIN = 512 * 1024 * 1024
@@ -190,6 +192,12 @@ class ParsedArgs:
     json: bool = False                # status (machine-readable output)
     skip_install: bool = False        # setup (only check, don't install)
     schedule_time: Optional[str] = None  # schedule (HH:MM)
+    schedule_every: Optional[str] = None # schedule (minutes)
+    web_port: Optional[str] = None       # web
+    web_host: Optional[str] = None       # web
+    web_install: bool = False            # web
+    web_uninstall: bool = False          # web
+    web_show_link: bool = False          # web
     jellyfin_url: Optional[str] = None   # jellyfin
     jellyfin_key: Optional[str] = None   # jellyfin
     jellyfin_map: Optional[str] = None   # jellyfin (local=remote)
@@ -220,7 +228,7 @@ FLAGS = [
     # Global flag (applies to all commands)
     FlagDef("--debug", "debug",
             frozenset({"convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore",
-                       "setup", "status", "auto", "schedule", "jellyfin"})),
+                       "setup", "status", "auto", "schedule", "jellyfin", "web"})),
 
     # convert flags
     FlagDef("--force", "force", frozenset({"convert"}), short="-f"),
@@ -252,8 +260,16 @@ FLAGS = [
     FlagDef("--path-map", "jellyfin_map", frozenset({"jellyfin"}), takes_value=True),
     FlagDef("--off", "jellyfin_off", frozenset({"jellyfin"})),
 
+    # web only
+    FlagDef("--port", "web_port", frozenset({"web"}), takes_value=True),
+    FlagDef("--host", "web_host", frozenset({"web"}), takes_value=True),
+    FlagDef("--install", "web_install", frozenset({"web"})),
+    FlagDef("--uninstall", "web_uninstall", frozenset({"web"})),
+    FlagDef("--show-link", "web_show_link", frozenset({"web"})),
+
     # schedule only
     FlagDef("--time", "schedule_time", frozenset({"schedule"}), takes_value=True),
+    FlagDef("--every", "schedule_every", frozenset({"schedule"}), takes_value=True),
 
     # setup only
     FlagDef("--skip-install", "skip_install", frozenset({"setup"})),
@@ -510,6 +526,11 @@ class Spinner:
         """Start the spinner."""
         self.running = True
         self.start_time = time.time()
+        # No animation when output goes to a log or the systemd journal
+        if not sys.stdout.isatty():
+            sys.stdout.write(f"{self.label}\n")
+            sys.stdout.flush()
+            return
         # Hide cursor
         sys.stdout.write("\033[?25l")
         sys.stdout.flush()
@@ -521,6 +542,8 @@ class Spinner:
         self.running = False
         if self.thread:
             self.thread.join(timeout=0.5)
+        if not sys.stdout.isatty():
+            return
         # Show cursor
         sys.stdout.write("\033[?25h")
         sys.stdout.flush()
@@ -571,6 +594,8 @@ class CompactBatchSpinner:
         """Start the spinner."""
         self.running = True
         self.start_time = time.time()
+        if not self._stdout.isatty():
+            return  # log/journal: only the final row is written
         # Hide cursor
         self._stdout.write("\033[?25l")
         self._stdout.flush()
@@ -582,9 +607,10 @@ class CompactBatchSpinner:
         self.running = False
         if self.thread:
             self.thread.join(timeout=0.5)
-        # Show cursor
-        self._stdout.write("\033[?25h")
-        self._stdout.flush()
+        if self._stdout.isatty():
+            # Show cursor
+            self._stdout.write("\033[?25h")
+            self._stdout.flush()
 
         # Print final status
         if success:
@@ -1234,6 +1260,70 @@ class ScanCache:
             pass
 
 
+class Activity:
+    """Progress of the running conversion and a log of finished ones (read by the web UI)."""
+
+    PROGRESS_FILE = CACHE_DIR / "progress.json"
+    LOG_FILE = CACHE_DIR / "activity.jsonl"
+    MAX_LINES = 500
+
+    @staticmethod
+    def set_progress(data: Optional[Dict[str, Any]]) -> None:
+        try:
+            if data is None:
+                Activity.PROGRESS_FILE.unlink(missing_ok=True)
+                return
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = Activity.PROGRESS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(Activity.PROGRESS_FILE)
+        except Exception:
+            pass
+
+    @staticmethod
+    def get_progress() -> Optional[Dict[str, Any]]:
+        try:
+            data = json.loads(Activity.PROGRESS_FILE.read_text())
+            pid = data.get("pid")
+            if pid:
+                os.kill(pid, 0)  # stale file from a process that died?
+            return data
+        except Exception:
+            return None
+
+    @staticmethod
+    def log(event: str, path: Path, reason: str = "") -> None:
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            entry = {"time": int(time.time()), "event": event, "file": str(path), "name": path.name}
+            if reason:
+                entry["reason"] = reason
+            with open(Activity.LOG_FILE, "a") as fh:
+                fh.write(json.dumps(entry) + "\n")
+            # Keep the log short
+            if Activity.LOG_FILE.stat().st_size > 200_000:
+                lines = Activity.LOG_FILE.read_text().splitlines()[-Activity.MAX_LINES:]
+                Activity.LOG_FILE.write_text("\n".join(lines) + "\n")
+        except Exception:
+            pass
+
+    @staticmethod
+    def recent(limit: int = 20) -> List[Dict[str, Any]]:
+        try:
+            lines = Activity.LOG_FILE.read_text().splitlines()
+        except Exception:
+            return []
+        out = []
+        for line in reversed(lines):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+            if len(out) >= limit:
+                break
+        return out
+
+
 class StatusHistory:
     """Last status result per set of folders (for the 'since last check' line)."""
 
@@ -1360,6 +1450,607 @@ class Jellyfin:
             print(f"{GREEN}Done{RESET} (full library scan started).")
         except Exception as e:
             print(f"{MAGENTA}Failed ({e}). Jellyfin will pick the files up at its next scan.{RESET}")
+
+
+# =============================================================================
+# WEB INTERFACE
+# =============================================================================
+
+class WebUI:
+    """Small built-in web interface (stdlib only): status, progress and run settings.
+
+    Runs `dovi_convert status --json` and `dovi_convert auto` as child processes, so the
+    web server itself never blocks and the CLI stays the single source of truth.
+    """
+
+    SERVICE_UNIT = "dovi_convert-web"
+    STATUS_INTERVAL = 15 * 60  # seconds between automatic status refreshes
+
+    def __init__(self, host: str, port: int):
+        self.host = host
+        self.port = port
+        self.exe = [sys.executable, str(Path(__file__).resolve())]
+        self.lock = threading.Lock()
+        self.status: Optional[Dict[str, Any]] = None
+        self.status_error = ""
+        self.refreshing = False
+        self.job: Optional[subprocess.Popen] = None
+        self.job_started = 0
+        self.job_log = CACHE_DIR / "web_job.log"
+        config = MediaLibrary.load_config()
+        self.token = config.get("web_token")
+        if not self.token:
+            import secrets
+            self.token = secrets.token_urlsafe(18)
+            config["web_token"] = self.token
+            MediaLibrary.save_config(config)
+
+    # ---- settings -------------------------------------------------------
+
+    DEFAULT_SETTINGS = {"mode": "manual", "time": "03:00", "backup": "el", "include_simple": False}
+
+    @staticmethod
+    def settings() -> Dict[str, Any]:
+        merged = dict(WebUI.DEFAULT_SETTINGS)
+        merged.update(MediaLibrary.load_config().get("web", {}) or {})
+        return merged
+
+    @staticmethod
+    def run_flags(settings: Dict[str, Any]) -> List[str]:
+        flags = {"el": ["--backup", "--delete"], "full": [], "none": ["--delete"]}.get(settings.get("backup"), [])
+        if settings.get("include_simple"):
+            flags.append("--include-simple")
+        return list(flags)
+
+    def apply_settings(self, new: Dict[str, Any]) -> Tuple[bool, str]:
+        settings = self.settings()
+        mode = new.get("mode", settings["mode"])
+        at = str(new.get("time", settings["time"]))
+        backup = new.get("backup", settings["backup"])
+        if mode not in ("manual", "night", "new") or backup not in ("el", "full", "none"):
+            return False, "Ugyldig valg."
+        if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", at):
+            return False, "Tid må være TT:MM, f.eks. 03:00."
+        settings.update({"mode": mode, "time": at, "backup": backup,
+                         "include_simple": bool(new.get("include_simple", settings["include_simple"]))})
+        config = MediaLibrary.load_config()
+        config["web"] = settings
+        MediaLibrary.save_config(config)
+
+        if mode == "manual":
+            args = ["schedule", "off"]
+        elif mode == "night":
+            args = ["schedule", "on", "--time", at] + self.run_flags(settings)
+        else:
+            args = ["schedule", "on", "--every", "30"] + self.run_flags(settings)
+        result = subprocess.run(self.exe + args, capture_output=True, text=True, timeout=60,
+                                env=dict(os.environ, NO_COLOR="1"))
+        out = ANSI_ESCAPE_RE.sub("", (result.stdout + result.stderr)).strip()
+        if result.returncode != 0:
+            return False, "Lagret, men tidsplanen kunne ikke settes: " + out.splitlines()[0] if out else "Lagret, men tidsplanen feilet."
+        return True, "Lagret."
+
+    # ---- background work ------------------------------------------------
+
+    def refresh_status(self) -> None:
+        with self.lock:
+            if self.refreshing:
+                return
+            self.refreshing = True
+
+        def work():
+            try:
+                result = subprocess.run(self.exe + ["status", "--json", "-v"], capture_output=True,
+                                        text=True, timeout=6 * 3600, env=dict(os.environ, NO_COLOR="1"))
+                data = json.loads(result.stdout) if result.stdout.strip() else None
+                with self.lock:
+                    if data:
+                        self.status, self.status_error = data, ""
+                    else:
+                        self.status_error = ANSI_ESCAPE_RE.sub("", result.stderr).strip()[-300:] or "Ingen data"
+            except Exception as e:
+                with self.lock:
+                    self.status_error = str(e)
+            finally:
+                with self.lock:
+                    self.refreshing = False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def job_running(self) -> bool:
+        return self.job is not None and self.job.poll() is None
+
+    def start_job(self) -> Tuple[bool, str]:
+        with self.lock:
+            if self.job_running():
+                return False, "En kjøring pågår allerede."
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            log = open(self.job_log, "w")
+            self.job = subprocess.Popen(self.exe + ["auto"] + self.run_flags(self.settings()),
+                                        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                        env=dict(os.environ, NO_COLOR="1"))
+            self.job_started = int(time.time())
+            job = self.job
+
+        def watch():
+            job.wait()
+            self.refresh_status()
+
+        threading.Thread(target=watch, daemon=True).start()
+        return True, "Konvertering startet."
+
+    def stop_job(self) -> Tuple[bool, str]:
+        with self.lock:
+            if not self.job_running():
+                return False, "Ingen kjøring å stoppe."
+            self.job.send_signal(signal.SIGINT)  # dovi_convert cleans up and keeps the original
+        return True, "Stopper etter at midlertidige filer er ryddet."
+
+    def periodic(self) -> None:
+        while True:
+            self.refresh_status()
+            time.sleep(self.STATUS_INTERVAL)
+
+    # ---- state for the page ---------------------------------------------
+
+    @staticmethod
+    def next_run() -> str:
+        try:
+            out = subprocess.run(["systemctl", "show", f"{SCHEDULE_UNIT}.timer", "-p", "NextElapseUSecRealtime",
+                                  "--value"], capture_output=True, text=True, timeout=5).stdout.strip()
+            return out if out and out != "n/a" else ""
+        except Exception:
+            return ""
+
+    def state(self) -> Dict[str, Any]:
+        with self.lock:
+            status, error, refreshing = self.status, self.status_error, self.refreshing
+            running = self.job_running()
+        dirs = MediaLibrary.saved_dirs()
+        folders = []
+        for d in dirs:
+            entry = {"path": str(d), "exists": d.is_dir(), "writable": False, "free": None}
+            if entry["exists"]:
+                entry["writable"] = MediaLibrary.write_problem(d) is None
+                try:
+                    entry["free"] = shutil.disk_usage(d).free
+                except OSError:
+                    pass
+            folders.append(entry)
+
+        complex_known = 0
+        if status and status.get("profile7_files"):
+            cache = ScanCache()
+            for f in status["profile7_files"]:
+                entry = cache.entries.get(f)
+                if entry and entry.get("verdict") == "COMPLEX":
+                    complex_known += 1
+
+        log_tail = ""
+        if running or (self.job and self.job.poll() is not None):
+            try:
+                text = ANSI_ESCAPE_RE.sub("", self.job_log.read_text(errors="replace"))
+                log_tail = "\n".join(line for line in text.splitlines()[-14:] if line.strip("=-"))
+            except Exception:
+                pass
+
+        jf = {"configured": Jellyfin.configured(), "ok": False, "name": ""}
+        if jf["configured"]:
+            jf["ok"], jf["name"] = Jellyfin.test()
+
+        return {
+            "version": VERSION,
+            "status": status,
+            "status_error": error,
+            "refreshing": refreshing,
+            "complex_known": complex_known,
+            "progress": Activity.get_progress(),
+            "job": {"running": running, "started": self.job_started, "log": log_tail},
+            "activity": Activity.recent(8),
+            "settings": self.settings(),
+            "next_run": self.next_run(),
+            "folders": folders,
+            "tools_missing": DependencyManager.find_missing(),
+            "system": {"os": SystemInfo.os_name(), "container": SystemInfo.container_type()},
+            "jellyfin": jf,
+        }
+
+    # ---- HTTP -----------------------------------------------------------
+
+    def make_handler(self):
+        ui = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            server_version = "dovi_convert"
+
+            def log_message(self, fmt, *args):  # keep the journal quiet
+                pass
+
+            def _authorized(self) -> bool:
+                cookies = self.headers.get("Cookie", "")
+                for part in cookies.split(";"):
+                    name, _, value = part.strip().partition("=")
+                    if name == "dovi_key" and value == ui.token:
+                        return True
+                return False
+
+            def _send(self, code: int, body: bytes, ctype: str, extra: Optional[Dict[str, str]] = None) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _json(self, code: int, data: Any) -> None:
+                self._send(code, json.dumps(data).encode("utf-8"), "application/json")
+
+            def do_GET(self):
+                from urllib.parse import urlparse, parse_qs
+                url = urlparse(self.path)
+                if url.path == "/":
+                    key = parse_qs(url.query).get("key", [""])[0]
+                    if key and key == ui.token:
+                        cookie = f"dovi_key={ui.token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict"
+                        self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
+                        return
+                    if not self._authorized():
+                        self._send(401, WEB_LOCKED_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                        return
+                    self._send(200, WEB_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                if url.path == "/api/state":
+                    if not self._authorized():
+                        self._json(401, {"error": "unauthorized"})
+                        return
+                    self._json(200, ui.state())
+                    return
+                self._send(404, b"Not found", "text/plain")
+
+            def do_POST(self):
+                if not self._authorized():
+                    self._json(401, {"error": "unauthorized"})
+                    return
+                length = min(int(self.headers.get("Content-Length", 0) or 0), 10_000)
+                try:
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                except ValueError:
+                    body = {}
+                if self.path == "/api/run":
+                    ok, msg = ui.start_job()
+                elif self.path == "/api/stop":
+                    ok, msg = ui.stop_job()
+                elif self.path == "/api/refresh":
+                    ui.refresh_status()
+                    ok, msg = True, "Sjekker biblioteket..."
+                elif self.path == "/api/settings":
+                    ok, msg = ui.apply_settings(body if isinstance(body, dict) else {})
+                else:
+                    self._json(404, {"error": "not found"})
+                    return
+                self._json(200 if ok else 400, {"ok": ok, "message": msg})
+
+        return Handler
+
+    @staticmethod
+    def local_addresses() -> List[str]:
+        import socket
+        addrs = []
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("10.255.255.255", 1))  # no packet is sent; picks the LAN interface
+            addrs.append(s.getsockname()[0])
+            s.close()
+        except Exception:
+            pass
+        return addrs or ["127.0.0.1"]
+
+    def serve(self) -> int:
+        server_cls = http.server.ThreadingHTTPServer
+        try:
+            httpd = server_cls((self.host, self.port), self.make_handler())
+        except OSError as e:
+            print(f"{RED}Could not listen on {self.host}:{self.port}: {e}{RESET}")
+            return 1
+        threading.Thread(target=self.periodic, daemon=True).start()
+        print(f"{GREEN}dovi_convert web is running.{RESET} Open this link (it logs you in):")
+        hosts = self.local_addresses() if self.host in ("0.0.0.0", "") else [self.host]
+        for h in hosts:
+            print(f"  http://{h}:{self.port}/?key={self.token}")
+        print("Stop with Ctrl+C.")
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            httpd.server_close()
+        return 0
+
+    @staticmethod
+    def install_service(port: int) -> int:
+        unit = Path("/etc/systemd/system") / f"{WebUI.SERVICE_UNIT}.service"
+        if not (Path("/run/systemd/system").is_dir() and shutil.which("systemctl")):
+            print(f"{RED}systemd is not running here.{RESET} Start it by hand: dovi_convert web --port {port}")
+            return 1
+        if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+            print(f"{RED}Run as root to install the service.{RESET}")
+            return 1
+        exe = shutil.which("dovi_convert") or f"{sys.executable} {Path(sys.argv[0]).resolve()}"
+        unit.write_text(
+            "[Unit]\n"
+            "Description=dovi_convert web interface\n"
+            "After=network-online.target remote-fs.target\n\n"
+            "[Service]\n"
+            f"Environment=HOME={Path.home()}\n"
+            "Environment=NO_COLOR=1\n"
+            f"ExecStart={exe} web --port {port}\n"
+            "Restart=on-failure\n"
+            "KillSignal=SIGINT\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+        )
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+        result = subprocess.run(["systemctl", "enable", "--now", f"{WebUI.SERVICE_UNIT}.service"],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"{RED}Could not start the service:{RESET} {result.stderr.strip()}")
+            return 1
+        token = MediaLibrary.load_config().get("web_token", "")
+        print(f"{GREEN}Web interface installed and running on port {port}.{RESET}")
+        for h in WebUI.local_addresses():
+            print(f"  http://{h}:{port}/?key={token}")
+        print(f"  Log: journalctl -u {WebUI.SERVICE_UNIT}.service")
+        return 0
+
+    @staticmethod
+    def uninstall_service() -> int:
+        unit = Path("/etc/systemd/system") / f"{WebUI.SERVICE_UNIT}.service"
+        subprocess.run(["systemctl", "disable", "--now", f"{WebUI.SERVICE_UNIT}.service"], capture_output=True)
+        unit.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+        print("Web interface service removed.")
+        return 0
+
+
+WEB_LOCKED_HTML = """<!doctype html><html lang="nb"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>dovi_convert</title></head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0D12;color:#E8EAF0;font-family:system-ui,sans-serif">
+<div style="max-width:420px;padding:24px;line-height:1.5"><h1 style="font-size:22px">dovi_convert</h1>
+<p>Åpne lenken som <code>dovi_convert web</code> skrev ut (den slutter på <code>?key=…</code>).
+Finner du den ikke, kjør <code>dovi_convert web --show-link</code> i containeren.</p></div></body></html>"""
+
+WEB_HTML = r"""<!doctype html>
+<html lang="nb">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0B0D12">
+<title>dovi_convert</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0B0D12;--card:#12151D;--line:#1E2330;--text:#E8EAF0;--muted:#A3AABB;--accent:#8B7CF6;--warn:#F5B84A;--ok:#4ADE9A;--bad:#F87171}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 Inter,system-ui,sans-serif}
+h1,h2,.num{font-family:'Space Grotesk',Inter,sans-serif}
+a{color:#B4AAFF}
+button{font:inherit;cursor:pointer}
+.wrap{display:flex;flex-wrap:wrap;min-height:100vh}
+nav{flex:1 1 220px;max-width:260px;padding:28px 18px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:24px}
+.brand{display:flex;align-items:center;gap:10px;padding:0 8px;font:700 17px 'Space Grotesk',sans-serif}
+.logo{width:34px;height:34px;border-radius:10px;background:var(--accent);display:flex;align-items:center;justify-content:center}
+.sys{margin-top:auto;padding:14px;border-radius:12px;background:var(--card);border:1px solid var(--line);display:flex;flex-direction:column;gap:6px;font-size:13px}
+main{flex:999 1 560px;min-width:0;max-width:1240px;padding:32px 40px 48px;display:flex;flex-direction:column;gap:20px}
+header{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:16px}
+h1{margin:0;font-size:34px;font-weight:600;letter-spacing:-.02em}
+.muted{color:var(--muted)}
+.btns{display:flex;gap:10px;flex-wrap:wrap}
+.btn{height:44px;padding:0 18px;border-radius:10px;border:1px solid #2A3040;background:var(--card);color:var(--text);font-weight:500}
+.btn.primary{border:0;background:var(--accent);color:#0B0D12;font-weight:600}
+.btn.danger{border-color:#5A2A33;color:#FCA5A5}
+.btn:disabled{opacity:.5;cursor:default}
+.card{padding:22px;border-radius:18px;background:var(--card);border:1px solid var(--line)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
+.hero{grid-column:span 2;display:flex;flex-wrap:wrap;align-items:center;gap:28px}
+.ring{position:relative;width:168px;height:168px;flex:none}
+.ring .c{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.num{font-size:32px;font-weight:700}
+.bar{height:10px;border-radius:5px;background:#232838;overflow:hidden}
+.bar>div{height:100%;border-radius:5px;background:var(--accent);transition:width .4s}
+.bar.split{background:#F5B84A33;height:8px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px;align-items:start}
+.col{display:flex;flex-direction:column;gap:16px;min-width:0}
+h2{margin:0;font-size:16px;font-weight:600}
+.row{display:flex;justify-content:space-between;gap:12px}
+.act{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid #1B2029}
+.dot{width:8px;height:8px;border-radius:4px;flex:none}
+.ell{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding:5px;border-radius:12px;background:var(--bg);border:1px solid var(--line)}
+.seg button{height:44px;border-radius:8px;border:0;background:transparent;color:var(--muted);font-weight:600;font-size:13px}
+.seg button[aria-checked=true]{background:var(--accent);color:#0B0D12}
+.opt{display:flex;align-items:flex-start;gap:12px;width:100%;padding:14px;border-radius:12px;background:#0F1218;border:1px solid var(--line);color:var(--text);text-align:left}
+.opt[aria-checked=true]{background:#1A1830;border-color:var(--accent)}
+.opt .r{flex:none;margin-top:2px;width:16px;height:16px;border-radius:9px;border:2px solid #3A4152}
+.opt[aria-checked=true] .r{border:5px solid var(--accent)}
+.switch{flex:none;width:52px;height:30px;border-radius:15px;border:0;padding:3px;display:flex;background:#2A3040}
+.switch[aria-checked=true]{background:var(--accent);justify-content:flex-end}
+.switch span{width:24px;height:24px;border-radius:12px;background:#F3F4F8}
+.jf{padding:16px;border-radius:14px;display:flex;flex-direction:column;gap:6px}
+.jf.ok{background:#0F1A1A;border:1px solid #1D3B37}
+.jf.no{background:#1A1610;border:1px solid #3B3220}
+input[type=time]{height:44px;padding:0 12px;border-radius:10px;border:1px solid #2A3040;background:var(--bg);color:var(--text);font:inherit;color-scheme:dark}
+pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospace,monospace;color:var(--muted);max-height:180px;overflow:auto}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:12px 18px;border-radius:12px;background:#1E2230;border:1px solid #2E3446;opacity:0;transition:opacity .25s;pointer-events:none}
+.toast.show{opacity:1}
+.chip{padding:4px 10px;border-radius:999px;background:#181C27;color:#D2D6E0}
+@media (max-width:720px){nav{max-width:none;flex-basis:100%;border-right:0;border-bottom:1px solid var(--line);padding:16px 18px;flex-direction:row;flex-wrap:wrap;align-items:center;gap:14px}.sys{margin:0;flex-basis:100%;flex-direction:row;flex-wrap:wrap;gap:4px 14px}main{padding:20px 16px 40px}.hero{grid-column:auto}h1{font-size:26px}}
+@media (prefers-reduced-motion:reduce){.bar>div{transition:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav aria-label="dovi_convert">
+  <div class="brand"><div class="logo"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0B0D12" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10a5 5 0 0 1 0 10H4z"/><path d="M14 7h6M14 17h6"/></svg></div>dovi_convert</div>
+  <div class="sys" id="sys">…</div>
+</nav>
+<main>
+  <header>
+    <div><h1>Oversikt</h1><div class="muted" id="sub">Laster…</div></div>
+    <div class="btns">
+      <button class="btn" id="scan" type="button">Skann nå</button>
+      <button class="btn primary" id="run" type="button">Start konvertering</button>
+    </div>
+  </header>
+
+  <section class="grid" aria-label="Status">
+    <div class="card hero">
+      <div class="ring">
+        <svg width="168" height="168" viewBox="0 0 168 168" role="img" id="ringsvg" aria-label="">
+          <circle cx="84" cy="84" r="70" fill="none" stroke="#232838" stroke-width="14"/>
+          <circle id="ringarc" cx="84" cy="84" r="70" fill="none" stroke="#8B7CF6" stroke-width="14" stroke-linecap="round" stroke-dasharray="0 440" transform="rotate(-90 84 84)"/>
+        </svg>
+        <div class="c"><div class="num" id="pct" style="font-size:40px">–</div><div class="muted" style="font-size:12px">konvertert</div></div>
+      </div>
+      <div style="flex:1 1 220px;display:flex;flex-direction:column;gap:12px">
+        <div id="headline" style="font:600 22px/1.25 'Space Grotesk',sans-serif">Henter status…</div>
+        <div class="muted" style="display:flex;flex-wrap:wrap;gap:18px">
+          <span style="display:flex;align-items:center;gap:8px"><span class="dot" style="background:var(--accent);border-radius:3px;width:10px;height:10px"></span><span id="p8">Profile 8.1</span></span>
+          <span style="display:flex;align-items:center;gap:8px"><span class="dot" style="background:var(--warn);border-radius:3px;width:10px;height:10px"></span><span id="p7">Profile 7</span></span>
+        </div>
+        <div id="delta" style="color:var(--ok);font-weight:500"></div>
+      </div>
+    </div>
+    <div class="card" style="display:flex;flex-direction:column;gap:8px"><div class="muted">Gjenstår</div><div class="num" id="left" style="color:var(--warn)">–</div><div class="muted" id="leftsub"></div></div>
+    <div class="card" style="display:flex;flex-direction:column;gap:8px"><div class="muted">Neste kjøring</div><div class="num" id="next">–</div><div class="muted" id="nextsub"></div></div>
+  </section>
+
+  <section class="card" id="nowcard" aria-label="Pågår nå" style="display:none;flex-direction:column;gap:14px">
+    <div class="row" style="align-items:center"><div style="display:flex;align-items:center;gap:10px"><span class="dot" style="background:var(--accent);box-shadow:0 0 0 4px #2A2550"></span><h2>Pågår nå</h2></div>
+    <button class="btn danger" id="stop" type="button" style="height:36px">Stopp</button></div>
+    <div class="row" style="flex-wrap:wrap"><div id="nowname" style="font-size:18px;font-weight:600">…</div><div class="muted" id="nowinfo"></div></div>
+    <div class="bar"><div id="nowbar" style="width:0%"></div></div>
+    <pre id="log"></pre>
+  </section>
+
+  <div class="two">
+    <div class="col">
+      <section class="card" aria-label="Per mappe" style="display:flex;flex-direction:column;gap:16px"><h2>Per mappe</h2><div id="folders" style="display:flex;flex-direction:column;gap:16px"></div></section>
+      <section class="card" aria-label="Siste aktivitet"><h2 style="margin-bottom:10px">Siste aktivitet</h2><div id="activity"></div></section>
+    </div>
+
+    <section class="card" aria-label="Kjøring" style="display:flex;flex-direction:column;gap:20px">
+      <div><h2>Kjøring</h2><div class="muted">Velg hvordan dovi_convert jobber.</div></div>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <div style="font-weight:500">Når</div>
+        <div class="seg" role="radiogroup" aria-label="Når" id="mode">
+          <button type="button" role="radio" data-v="manual">Manuelt</button>
+          <button type="button" role="radio" data-v="night">Hver natt</button>
+          <button type="button" role="radio" data-v="new">Nye filer</button>
+        </div>
+        <div id="timerow" style="display:flex;align-items:center;gap:12px"><label for="time" class="muted">Klokkeslett</label><input type="time" id="time" value="03:00"></div>
+        <div class="muted" id="modehelp"></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px" role="radiogroup" aria-label="Backup av originalen" id="backup">
+        <div style="font-weight:500">Backup av originalen</div>
+        <button type="button" role="radio" class="opt" data-v="el"><span class="r"></span><span><b style="font-weight:500">Kun forbedringslaget (.dovi)</b><br><span class="muted" style="font-size:13px">Ca. 10–15 % av filen. Originalen kan bygges opp igjen med <code>dovi_convert restore</code>.</span></span></button>
+        <button type="button" role="radio" class="opt" data-v="full"><span class="r"></span><span><b style="font-weight:500">Hele originalen</b><br><span class="muted" style="font-size:13px">Tryggest, men krever like mye ekstra plass som filen.</span></span></button>
+        <button type="button" role="radio" class="opt" data-v="none"><span class="r"></span><span><b style="font-weight:500">Ingen backup</b><br><span class="muted" style="font-size:13px">Sparer mest plass. Kan ikke angres.</span></span></button>
+      </div>
+      <div class="row" style="align-items:center">
+        <div><div style="font-weight:500">Ta med Simple FEL</div><div class="muted" style="font-size:13px">Trolig trygge, men ikke 100 % sikre</div></div>
+        <button type="button" class="switch" role="switch" id="simple" aria-label="Ta med Simple FEL" aria-checked="false"><span></span></button>
+      </div>
+      <div class="jf no" id="jf"></div>
+      <button class="btn primary" id="save" type="button" style="height:46px">Lagre innstillinger</button>
+    </section>
+  </div>
+</main>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var draft=null, dirty=false, last=null;
+  var MODE_HELP={manual:'Ingenting skjer før du trykker Start konvertering.',night:'Konverterer trygge filer hver natt. Filer som fortsatt kopieres hoppes over.',new:'Sjekker hvert 30. minutt og tar nye filer 30 minutter etter at de er ferdig kopiert.'};
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+  function gb(b){if(b==null)return '';var t=b/1099511627776;return t>=1?t.toFixed(1).replace('.',',')+' TB':(b/1073741824).toFixed(0)+' GB'}
+  function hm(ts){var d=new Date(ts*1000),n=new Date();var t=d.toLocaleTimeString('nb-NO',{hour:'2-digit',minute:'2-digit'});return d.toDateString()===n.toDateString()?t:d.toLocaleDateString('nb-NO',{day:'numeric',month:'short'})+' '+t}
+  function toast(m){var t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(toast.h);toast.h=setTimeout(function(){t.classList.remove('show')},3500)}
+  function post(path,body){return fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})}).then(function(r){return r.json()}).then(function(j){toast(j.message||'OK');load();return j})}
+
+  function renderSettings(){
+    var s=draft;
+    Array.prototype.forEach.call($('mode').children,function(b){b.setAttribute('aria-checked',String(b.dataset.v===s.mode))});
+    Array.prototype.forEach.call($('backup').querySelectorAll('.opt'),function(b){b.setAttribute('aria-checked',String(b.dataset.v===s.backup))});
+    $('simple').setAttribute('aria-checked',String(!!s.include_simple));
+    $('time').value=s.time; $('timerow').style.display=s.mode==='night'?'flex':'none';
+    $('modehelp').textContent=MODE_HELP[s.mode]||'';
+  }
+  function setDraft(k,v){draft[k]=v;dirty=true;renderSettings()}
+  Array.prototype.forEach.call($('mode').children,function(b){b.onclick=function(){setDraft('mode',b.dataset.v)}});
+  Array.prototype.forEach.call($('backup').querySelectorAll('.opt'),function(b){b.onclick=function(){setDraft('backup',b.dataset.v)}});
+  $('simple').onclick=function(){setDraft('include_simple',!draft.include_simple)};
+  $('time').onchange=function(){setDraft('time',$('time').value)};
+  $('save').onclick=function(){post('/api/settings',draft).then(function(j){if(j.ok)dirty=false})};
+  $('run').onclick=function(){post('/api/run')};
+  $('stop').onclick=function(){post('/api/stop')};
+  $('scan').onclick=function(){post('/api/refresh')};
+
+  function render(d){
+    last=d;
+    if(!dirty){draft=JSON.parse(JSON.stringify(d.settings));renderSettings()}
+    var st=d.status, c=st&&st.counts;
+    if(st&&st.percent_converted!=null){
+      var p=st.percent_converted;$('pct').textContent=Math.round(p)+' %';
+      $('ringarc').setAttribute('stroke-dasharray',(439.8*p/100).toFixed(1)+' 439.8');
+      $('ringsvg').setAttribute('aria-label',Math.round(p)+' prosent konvertert');
+      $('headline').textContent=c.profile8+' av '+(c.profile7+c.profile8)+' Dolby Vision-filer spilles nå som Profile 8.1';
+    }else if(st){$('pct').textContent='–';$('headline').textContent='Fant ingen Dolby Vision Profile 7- eller 8-filer.'}
+    else{$('headline').textContent=d.refreshing?'Sjekker biblioteket… (første gang kan ta litt tid)':(d.status_error||'Ingen status ennå.')}
+    $('p8').textContent='Profile 8.1 · '+(c?c.profile8:'–');$('p7').textContent='Profile 7 · '+(c?c.profile7:'–');
+    var delta='';if(st&&st.previous&&c){var x=c.profile8-st.previous.p8;if(x>0)delta='+'+x+' siden forrige sjekk'}$('delta').textContent=delta;
+    $('left').textContent=c?c.profile7:'–';
+    $('leftsub').textContent=c?(d.complex_known?d.complex_known+' av dem er Complex FEL og hoppes over':'Profile 7-filer som ikke er konvertert')+(st.profile7_bytes?' · '+gb(st.profile7_bytes):''):'';
+    var s=d.settings;
+    $('next').textContent=s.mode==='manual'?'Manuelt':(s.mode==='new'?'Hver 30. min':s.time);
+    var free=d.folders.length&&d.folders[0].free!=null?gb(d.folders[0].free)+' ledig':'';
+    $('nextsub').textContent=[d.next_run?('neste: '+d.next_run.replace(/^\w+ /,'').replace(/:\d\d \w+$/,'')):'',free].filter(Boolean).join(' · ');
+    $('sub').textContent=(d.refreshing?'Sjekker biblioteket nå…':'Dolby Vision-biblioteket ditt')+(st?' · sist sjekket '+hm(st.time):'');
+
+    var pr=d.progress, running=d.job.running||!!pr;
+    $('nowcard').style.display=running||d.job.log?'flex':'none';
+    $('run').disabled=running;$('stop').style.display=running?'':'none';
+    if(pr){$('nowname').textContent=pr.name;var mins=Math.max(0,Math.round((Date.now()/1000-pr.started)/60));
+      $('nowinfo').textContent='Fil '+pr.index+' av '+pr.total+' · '+mins+' min';$('nowbar').style.width=(100*(pr.index-1)/Math.max(1,pr.total))+'%'}
+    else{$('nowname').textContent=running?'Forbereder…':'Siste kjøring';$('nowinfo').textContent='';$('nowbar').style.width=running?'0%':'100%'}
+    $('log').textContent=d.job.log||'';
+
+    var groups=(st&&st.folders_breakdown||[]).filter(function(g){return g.profile7+g.profile8>0});
+    $('folders').innerHTML=groups.length?groups.map(function(g){var t=g.profile7+g.profile8,p=Math.round(100*g.profile8/t);var name=g.folder.split('/').filter(Boolean).pop()||g.folder;
+      return '<div style="display:flex;flex-direction:column;gap:8px"><div class="row"><span style="font-weight:500" title="'+esc(g.folder)+'">'+esc(name)+'</span><span class="muted">'+g.profile8+' / '+t+' · '+p+' %</span></div><div class="bar split"><div style="width:'+p+'%"></div></div></div>'}).join(''):'<div class="muted">Ingen Dolby Vision-filer funnet ennå.</div>';
+
+    var col={converted:'var(--accent)',failed:'var(--bad)',skipped:'var(--warn)'},txt={converted:'Konvertert',failed:'Feilet',skipped:'Hoppet over'};
+    $('activity').innerHTML=d.activity.length?d.activity.map(function(a){return '<div class="act"><span class="dot" style="background:'+(col[a.event]||'#6B7385')+'"></span><span class="ell" title="'+esc(a.reason||a.file)+'">'+esc((txt[a.event]||a.event)+': '+a.name+(a.reason?' · '+a.reason:''))+'</span><span class="muted" style="font-size:13px;flex:none">'+hm(a.time)+'</span></div>'}).join(''):'<div class="muted">Ingenting ennå.</div>';
+
+    var jf=d.jellyfin;$('jf').className='jf '+(jf.ok?'ok':'no');
+    $('jf').innerHTML=jf.ok?'<b style="font-weight:600">✓ Jellyfin tilkoblet</b><span style="color:#B9C7C4">'+esc(jf.name)+'. Får beskjed om hver ferdige fil, så filmen er klar med én gang.</span>':
+      (jf.configured?'<b style="font-weight:600">Jellyfin svarer ikke</b><span class="muted">'+esc(jf.name)+'</span>':'<b style="font-weight:600">Jellyfin er ikke koblet til</b><span class="muted">Kjør <code>dovi_convert jellyfin</code> i containeren for å koble til.</span>');
+
+    var tools=d.tools_missing.length?'<span style="color:var(--bad)">Mangler: '+esc(d.tools_missing.join(', '))+'</span>':'<span style="display:flex;align-items:center;gap:8px"><span class="dot" style="background:var(--ok)"></span>Alle verktøy OK</span>';
+    var fl=d.folders.map(function(f){return '<span class="muted">'+esc(f.path)+' · '+(!f.exists?'<span style="color:var(--bad)">ikke funnet</span>':(f.writable?'skrivbar':'<span style="color:var(--bad)">skrivebeskyttet</span>'))+'</span>'}).join('');
+    $('sys').innerHTML='<span class="muted">'+esc((d.system.container?d.system.container.toUpperCase()+' · ':'')+d.system.os)+'</span>'+tools+(fl||'<span class="muted">Ingen mapper lagret – kjør dovi_convert setup</span>');
+  }
+  function load(){fetch('/api/state').then(function(r){if(r.status===401){location.reload();return null}return r.json()}).then(function(d){if(d)render(d)}).catch(function(){$('sub').textContent='Mister kontakt med serveren…'})}
+  load();setInterval(load,5000);
+})();
+</script>
+</body>
+</html>
+"""
 
 
 # =============================================================================
@@ -1714,6 +2405,7 @@ class HelpText:
         print("  auto                  Convert all safe files in the saved folders (unattended).")
         print("  schedule [on|off]     Run 'auto' every night (systemd timer).")
         print("  jellyfin              Connect Jellyfin so converted files show up at once.")
+        print("  web                   Web interface: status, progress and settings.")
         print("  scan [path]           Scan file(s) or directory.")
         print("  inspect [file]        Full RPU structure inspection.")
         print("  convert [file|dir]    Convert files or directories.")
@@ -1826,6 +2518,19 @@ class HelpText:
           {BOLD}--include-simple{RESET}          Also convert Simple FEL files.
           {BOLD}-t, --temp [path]{RESET}         Write temp files to a faster drive.
 
+  {BOLD}web{RESET}
+       Starts the web interface on port {WEB_DEFAULT_PORT}: percent converted, per-folder progress,
+       the running conversion, recent activity and the run settings (when to run,
+       backup type, Simple FEL), plus Start/Stop buttons. Prints a link with a login
+       key; open it once per browser. Settings made there set up the schedule.
+
+       Options:
+          {BOLD}--port N{RESET}                  Port (default {WEB_DEFAULT_PORT}).
+          {BOLD}--host ADDR{RESET}               Listen address (default 0.0.0.0, all).
+          {BOLD}--install{RESET}                 Run it as a service that starts at boot (systemd).
+          {BOLD}--uninstall{RESET}               Remove that service.
+          {BOLD}--show-link{RESET}               Print the login link again.
+
   {BOLD}jellyfin{RESET}
        Connects a Jellyfin server. After every run that converted files, Jellyfin is
        told to re-read exactly those files (or does a library scan as a fallback),
@@ -1849,6 +2554,8 @@ class HelpText:
 
        Options:
           {BOLD}--time HH:MM{RESET}              Time of day. Default: 03:00.
+          {BOLD}--every MIN{RESET}               Run every N minutes instead (e.g. 30), to pick up
+                                    new files soon after they are copied in.
 
   {BOLD}scan [path] [path2] ...{RESET}
        Scan files or directories to identify format and conversion candidates.
@@ -2415,6 +3122,9 @@ class DoviConvertApp:
         self.backup_archives_created: List[Path] = []
 
         self._backup_archive_path: Optional[Path] = None
+
+        # (index, total) of the file being converted in a batch, for progress reporting
+        self.progress_ctx: Optional[Tuple[int, int]] = None
 
         # Files converted in this run (for the Jellyfin library refresh)
         self.converted_paths: List[Path] = []
@@ -3322,7 +4032,29 @@ class DoviConvertApp:
         return None
 
     def cmd_convert(self, filepath: Path, mode: str = "manual", batch_source_dir: Optional[Path] = None) -> int:
-        """Convert a single file. Returns 0=success, 1=error, 2=skip, 130=abort."""
+        """Convert a single file. Returns 0=success, 1=error, 2=skip, 130=abort.
+
+        Also publishes progress and an activity entry for the web interface.
+        """
+        idx, total = self.progress_ctx or (1, 1)
+        Activity.set_progress({"file": str(filepath), "name": filepath.name, "index": idx,
+                               "total": total, "started": int(time.time()), "pid": os.getpid()})
+        res = 130
+        try:
+            res = self._cmd_convert(filepath, mode, batch_source_dir)
+        finally:
+            Activity.set_progress(None)
+            if res == 0:
+                Activity.log("converted", filepath)
+            elif res == 1:
+                Activity.log("failed", filepath, self.last_fail_reason)
+            elif res == 2:
+                Activity.log("skipped", filepath, self.last_fail_reason)
+            self.progress_ctx = None
+        return res
+
+    def _cmd_convert(self, filepath: Path, mode: str = "manual", batch_source_dir: Optional[Path] = None) -> int:
+        """Convert a single file (see cmd_convert)."""
 
         # 1. Validation
         res = self._convert_validate(filepath, mode)
@@ -3965,6 +4697,7 @@ class DoviConvertApp:
                 spinner.start()
 
                 # Re-analyze and convert with suppressed output
+                self.progress_ctx = (idx, queue_count)
                 self.analyze_file(filepath)
                 self.last_fail_reason = ""
                 batch_source = file_source_map.get(filepath, None)
@@ -4394,6 +5127,7 @@ class DoviConvertApp:
         print("  dovi_convert status                      How much is converted already")
         print("  dovi_convert scan --library --candidates Which files can be converted")
         print("  dovi_convert convert --library           Convert everything that is safe")
+        print("  dovi_convert web --install               Web interface on port 8090 (starts at boot)")
         print()
         return 0 if deps_ok else 1
 
@@ -4713,7 +5447,8 @@ class DoviConvertApp:
         print("After each run, converted files are sent to Jellyfin to be re-read.")
         return 0 if ok else 1
 
-    def cmd_schedule(self, action: str, at_time: Optional[str], forward_flags: List[str]) -> int:
+    def cmd_schedule(self, action: str, at_time: Optional[str], forward_flags: List[str],
+                     every: Optional[str] = None) -> int:
         """Install, remove or show a systemd timer that runs `dovi_convert auto` every night."""
         action = action or "show"
         unit_dir = Path("/etc/systemd/system")
@@ -4760,10 +5495,20 @@ class DoviConvertApp:
             print(f"{GREEN}Automatic conversion turned off.{RESET}")
             return 0
 
-        at_time = at_time or "03:00"
-        if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", at_time):
-            print(f"{RED}Error: --time must be HH:MM (24h), e.g. 03:00{RESET}")
-            return 1
+        if every:
+            if not every.isdigit() or not (int(every) in (5, 10, 15, 20, 30) or (int(every) % 60 == 0 and 60 <= int(every) <= 720)):
+                print(f"{RED}Error: --every takes minutes: 5, 10, 15, 20, 30, or whole hours (60, 120, ... 720).{RESET}")
+                return 1
+            minutes = int(every)
+            calendar = f"*:0/{minutes}" if minutes < 60 else f"*-*-* 0/{minutes // 60}:00:00"
+            when = f"every {minutes} minutes" if minutes < 60 else f"every {minutes // 60} hour(s)"
+        else:
+            at_time = at_time or "03:00"
+            if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", at_time):
+                print(f"{RED}Error: --time must be HH:MM (24h), e.g. 03:00{RESET}")
+                return 1
+            calendar = f"*-*-* {at_time}:00"
+            when = f"every day at {at_time}"
         if not MediaLibrary.saved_dirs():
             print(f"{RED}No media folders saved. Run 'dovi_convert setup' first.{RESET}")
             return 1
@@ -4783,11 +5528,11 @@ class DoviConvertApp:
         )
         timer.write_text(
             "[Unit]\n"
-            "Description=Run dovi_convert auto every night\n\n"
+            "Description=Run dovi_convert auto on a schedule\n\n"
             "[Timer]\n"
-            f"OnCalendar=*-*-* {at_time}:00\n"
+            f"OnCalendar={calendar}\n"
             "Persistent=true\n"
-            "RandomizedDelaySec=5min\n\n"
+            f"RandomizedDelaySec={'30s' if every else '5min'}\n\n"
             "[Install]\n"
             "WantedBy=timers.target\n"
         )
@@ -4797,7 +5542,7 @@ class DoviConvertApp:
         if result.returncode != 0:
             print(f"{RED}Could not enable the timer:{RESET} {result.stderr.strip()}")
             return 1
-        print(f"{GREEN}Automatic conversion is on: every day at {at_time}.{RESET}")
+        print(f"{GREEN}Automatic conversion is on: {when}.{RESET}")
         print(f"  Command: {exec_line}")
         print(f"  Run now:  systemctl start {SCHEDULE_UNIT}.service")
         print(f"  Log:      journalctl -u {SCHEDULE_UNIT}.service")
@@ -5173,7 +5918,7 @@ class DoviConvertApp:
 COMMAND_FLAGS = {
     cmd: {f.field for f in FLAGS if cmd in f.commands}
     for cmd in ["convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore",
-                "setup", "status", "auto", "schedule", "jellyfin"]
+                "setup", "status", "auto", "schedule", "jellyfin", "web"]
 }
 COMMAND_FLAGS["help"] = set()  # help takes no flags
 
@@ -5235,7 +5980,8 @@ def parse_args(argv: List[str]) -> ParsedArgs:
                         setattr(parsed, flag.field, Path(value))
                     elif flag.field == "backup_source":
                         parsed.backup_source = value
-                    elif flag.field in ("schedule_time", "jellyfin_url", "jellyfin_key", "jellyfin_map"):
+                    elif flag.field in ("schedule_time", "schedule_every", "jellyfin_url", "jellyfin_key",
+                                        "jellyfin_map", "web_port", "web_host"):
                         setattr(parsed, flag.field, value)
                     elif flag.field == "recursive":
                         parsed.recursive = True
@@ -5398,6 +6144,24 @@ def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
     elif parsed.command == "auto":
         return app.cmd_auto(app.resolve_library_dirs(parsed.directories, discover=False))
 
+    elif parsed.command == "web":
+        try:
+            port = int(parsed.web_port or WEB_DEFAULT_PORT)
+        except ValueError:
+            print(f"{RED}Error: --port must be a number.{RESET}")
+            return 1
+        if parsed.web_uninstall:
+            return WebUI.uninstall_service()
+        if parsed.web_install:
+            WebUI(parsed.web_host or "0.0.0.0", port)  # makes sure a login key exists
+            return WebUI.install_service(port)
+        ui = WebUI(parsed.web_host or "0.0.0.0", port)
+        if parsed.web_show_link:
+            for h in WebUI.local_addresses():
+                print(f"http://{h}:{port}/?key={ui.token}")
+            return 0
+        return ui.serve()
+
     elif parsed.command == "jellyfin":
         return app.cmd_jellyfin(parsed.jellyfin_url, parsed.jellyfin_key, parsed.jellyfin_map, parsed.jellyfin_off)
 
@@ -5412,7 +6176,7 @@ def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
             forward.append("--include-simple")
         if parsed.temp_dir:
             forward += ["--temp", str(parsed.temp_dir.resolve())]
-        return app.cmd_schedule(action, parsed.schedule_time, forward)
+        return app.cmd_schedule(action, parsed.schedule_time, forward, parsed.schedule_every)
 
     elif parsed.command == "scan":
         if parsed.library:
@@ -5561,7 +6325,7 @@ def main() -> None:
     # - help/usage/update-check need nothing
     if parsed.command in ("setup", "help", "", "update-check", "schedule", "jellyfin"):
         missing = []
-    elif parsed.command == "status":
+    elif parsed.command in ("status", "web"):
         missing = DependencyManager.find_missing(DependencyManager.STATUS_DEPS)
     else:
         missing = DependencyManager.find_missing()
