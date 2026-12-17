@@ -156,6 +156,7 @@ class Config:
     temp_dir: Optional[Path] = None
     output_dir: Optional[Path] = None
     backup_source: Optional[Path] = None
+    refresh_cache: bool = False
 
 
 @dataclass
@@ -234,7 +235,7 @@ FLAGS = [
     FlagDef("--candidates", "candidates_only", frozenset({"scan"})),
 
     # status only
-    FlagDef("--refresh", "refresh", frozenset({"status"})),
+    FlagDef("--refresh", "refresh", frozenset({"status", "scan", "convert"})),
     FlagDef("--json", "json", frozenset({"status"})),
 
     # schedule only
@@ -1138,6 +1139,41 @@ class StatusCache:
         except Exception:
             pass
 
+class ScanCache:
+    """Remembers FEL analysis verdicts (keyed by path, size and mtime), so re-scans are instant."""
+
+    FILE = CACHE_DIR / "scan_cache.json"
+
+    def __init__(self, enabled: bool = True):
+        self.entries: Dict[str, Dict[str, Any]] = {}
+        if enabled:
+            try:
+                data = json.loads(self.FILE.read_text())
+                if isinstance(data, dict) and data.get("version") == 1:
+                    self.entries = data.get("files", {})
+            except Exception:
+                pass
+
+    def get(self, path: Path, st: os.stat_result) -> Optional[Dict[str, Any]]:
+        entry = self.entries.get(str(path))
+        if entry and entry.get("size") == st.st_size and entry.get("mtime") == int(st.st_mtime):
+            return entry
+        return None
+
+    def put(self, path: Path, st: os.stat_result, verdict: str, reason: str) -> None:
+        self.entries[str(path)] = {"size": st.st_size, "mtime": int(st.st_mtime),
+                                   "verdict": verdict, "reason": reason}
+
+    def save(self) -> None:
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = self.FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"version": 1, "files": self.entries}))
+            tmp.replace(self.FILE)
+        except Exception:
+            pass
+
+
 class StatusHistory:
     """Last status result per set of folders (for the 'since last check' line)."""
 
@@ -1642,6 +1678,9 @@ class HelpText:
           {BOLD}-r, --recursive [depth]{RESET}   Scan subdirectories. Default depth: 5.
           {BOLD}--candidates{RESET}              Show only conversion candidates (Profile 7).
           {BOLD}-L, --library{RESET}             Scan the saved media folders (see setup).
+          {BOLD}--refresh{RESET}                 Re-analyze files even if a cached verdict exists.
+       FEL verdicts are cached per file (path, size, modification time), so scanning
+       the same files again is instant. Cache: ~/.cache/dovi_convert/scan_cache.json
 
   {BOLD}convert [file|dir] [file2|dir2] ...{RESET}
        Converts file(s) or directory contents to Profile 8.1.
@@ -2195,6 +2234,9 @@ class DoviConvertApp:
 
         self._backup_archive_path: Optional[Path] = None
 
+        # FEL analysis cache (created on first use)
+        self.scan_cache: Optional['ScanCache'] = None
+
         # Setup signal handlers
         signal.signal(signal.SIGINT, self._handle_signal)
         signal.signal(signal.SIGTERM, self._handle_signal)
@@ -2261,6 +2303,29 @@ class DoviConvertApp:
             except Exception:
                 pass
         self.temp_files.clear()
+
+    def _cached_fel_complexity(self, filepath: Path) -> ScanResult:
+        """check_fel_complexity with a per-file cache (path + size + mtime).
+
+        Only definite verdicts are cached; failed analyses are retried next time.
+        """
+        if self.scan_cache is None:
+            self.scan_cache = ScanCache(enabled=not self.config.refresh_cache)
+        try:
+            st = filepath.stat()
+        except OSError:
+            return self.check_fel_complexity(filepath)
+
+        cached = self.scan_cache.get(filepath, st)
+        if cached:
+            return ScanResult(verdict=cached["verdict"], reason=cached["reason"])
+
+        result = self.check_fel_complexity(filepath)
+        failed = ("Insufficient data" in result.reason or "Extraction failed" in result.reason)
+        if result.verdict in ("SAFE", "COMPLEX") and not failed and not self.abort_requested:
+            self.scan_cache.put(filepath, st, result.verdict, result.reason)
+            self.scan_cache.save()
+        return result
 
     def check_fel_complexity(self, filepath: Path) -> ScanResult:
         """Analyze RPU to detect Complex FEL."""
@@ -2496,7 +2561,7 @@ class DoviConvertApp:
         # Decision matrix
         if "dvhe.07" in mi or "Profile 7" in mi:
             # Profile 7 detected - run FEL analysis
-            self.scan_result = self.check_fel_complexity(filepath)
+            self.scan_result = self._cached_fel_complexity(filepath)
             
             if self.scan_result.verdict == "COMPLEX":
                 if "Insufficient data" in self.scan_result.reason or "Extraction failed" in self.scan_result.reason:
@@ -4842,6 +4907,7 @@ def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
     app.config.temp_dir = parsed.temp_dir
     app.config.output_dir = parsed.output_dir
     app.config.backup_source = Path(parsed.backup_source) if parsed.backup_source else None
+    app.config.refresh_cache = parsed.refresh
 
     # Validate temp/output dirs if specified
     if parsed.temp_dir:

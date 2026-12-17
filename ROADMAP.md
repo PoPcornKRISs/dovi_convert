@@ -10,13 +10,13 @@ This document outlines planned future development for `dovi_convert`.
 
 - **Fast-path Complex FEL detection** - When certain conditions are met in the HDR10 and DV metadata, we will assume Complex FEL. This is ultra-fast, as it only analyzes a few key metadata fields.
 
-- **Caching system for scan and inspect results** - Store the results of `-scan` and `-inspect` in a cache to avoid re-analyzing files. Once cached, results are reused for future scans and conversions.
+- **Caching system for scan and inspect results** - Store the results of `-scan` and `-inspect` in a cache to avoid re-analyzing files. Once cached, results are reused for future scans and conversions. *(Scan results: done in this fork. Inspect results: still open.)*
 
 - **Auto-Inspect Simple FEL During Scan** — New `-inspect-simple` flag for `-scan` that automatically runs full inspection on all Simple FEL files after the scan completes. Eliminates the need to manually run `-inspect` on each file. ([#16](https://github.com/cryptochrome/dovi_convert/issues/16))
 
 ## Planned for the future (in no particular order)
 
-- **Watch Folder Support** - for Docker users, set up a watch folder to automatically trigger conversions when new files are added to the folder.
+- **Watch Folder Support** - for Docker users, set up a watch folder to automatically trigger conversions when new files are added to the folder. *(Partly covered in this fork by `dovi_convert schedule`, a nightly timer.)*
 
 ## Under Consideration
 
