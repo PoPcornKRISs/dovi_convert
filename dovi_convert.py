@@ -25,7 +25,7 @@ DESCRIPTION:
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import json
 import math
 import os
@@ -93,6 +93,11 @@ DISCOVERY_MAX_DEPTH = 8
 
 # Folder depth used by scan/convert --library
 LIBRARY_RECURSIVE_DEPTH = 10
+
+# Automatic conversion (auto / schedule)
+AUTO_SETTLE_MINUTES = 30          # skip files modified more recently than this
+AUTO_LOCK_FILE = CACHE_DIR / "auto.lock"
+SCHEDULE_UNIT = "dovi_convert-auto"
 
 # dovi_tool GitHub releases (used when no package manager provides it)
 DOVI_TOOL_RELEASE_API = "https://api.github.com/repos/quietvoid/dovi_tool/releases/latest"
@@ -177,7 +182,9 @@ class ParsedArgs:
     create_backup: bool = False       # convert (create EL backup before conversion)
     library: bool = False             # scan, convert (use saved media folders)
     refresh: bool = False             # status (ignore cached results)
+    json: bool = False                # status (machine-readable output)
     skip_install: bool = False        # setup (only check, don't install)
+    schedule_time: Optional[str] = None  # schedule (HH:MM)
 
     # Path options
     temp_dir: Optional[Path] = None   # convert, batch, backup, restore
@@ -204,20 +211,20 @@ FLAGS = [
     # Global flag (applies to all commands)
     FlagDef("--debug", "debug",
             frozenset({"convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore",
-                       "setup", "status"})),
+                       "setup", "status", "auto", "schedule"})),
 
     # convert flags
     FlagDef("--force", "force", frozenset({"convert"}), short="-f"),
     FlagDef("--safe", "safe", frozenset({"convert", "inspect"}), short="-s"),
-    FlagDef("--delete", "delete_backup", frozenset({"convert"})),
-    FlagDef("--temp", "temp_dir", frozenset({"convert", "backup", "restore"}), short="-t",
+    FlagDef("--delete", "delete_backup", frozenset({"convert", "auto", "schedule"})),
+    FlagDef("--temp", "temp_dir", frozenset({"convert", "backup", "restore", "auto", "schedule"}), short="-t",
             takes_value=True),
     FlagDef("--output", "output_dir", frozenset({"convert", "backup", "restore"}), short="-o",
             takes_value=True),
-    FlagDef("--backup", "create_backup", frozenset({"convert"}), short="-b"),
+    FlagDef("--backup", "create_backup", frozenset({"convert", "auto", "schedule"}), short="-b"),
     FlagDef("--hdr10", "hdr10", frozenset({"convert"})),
     FlagDef("--yes", "yes", frozenset({"convert", "cleanup", "setup"}), short="-y"),
-    FlagDef("--include-simple", "include_simple", frozenset({"convert"})),
+    FlagDef("--include-simple", "include_simple", frozenset({"convert", "auto", "schedule"})),
     FlagDef("--recursive", "recursive", frozenset({"scan", "convert", "cleanup"}), short="-r",
             takes_value=True, optional_value=True, default_value=5),
     FlagDef("--verbose", "verbose", frozenset({"convert", "status"}), short="-v"),
@@ -228,6 +235,10 @@ FLAGS = [
 
     # status only
     FlagDef("--refresh", "refresh", frozenset({"status"})),
+    FlagDef("--json", "json", frozenset({"status"})),
+
+    # schedule only
+    FlagDef("--time", "schedule_time", frozenset({"schedule"}), takes_value=True),
 
     # setup only
     FlagDef("--skip-install", "skip_install", frozenset({"setup"})),
@@ -1498,6 +1509,8 @@ class HelpText:
         print(f"{BOLD}Commands:{RESET}")
         print("  setup [dir]           Check system, install tools, find media folders.")
         print("  status [dir]          Show how much of your library is converted.")
+        print("  auto                  Convert all safe files in the saved folders (unattended).")
+        print("  schedule [on|off]     Run 'auto' every night (systemd timer).")
         print("  scan [path]           Scan file(s) or directory.")
         print("  inspect [file]        Full RPU structure inspection.")
         print("  convert [file|dir]    Convert files or directories.")
@@ -1595,6 +1608,29 @@ class HelpText:
        Options:
           {BOLD}-v, --verbose{RESET}             List the files that are still Profile 7.
           {BOLD}--refresh{RESET}                 Ignore the cache and re-read every file.
+          {BOLD}--json{RESET}                    Print the result as JSON (for dashboards/scripts).
+
+  {BOLD}auto{RESET}
+       Unattended conversion of the saved media folders, made for timers/cron.
+       Never asks questions (like convert -y): converts MEL and safe files,
+       skips Complex FEL and Simple FEL (unless --include-simple), skips files
+       changed in the last {AUTO_SETTLE_MINUTES} minutes (still copying), and only runs once
+       at a time. Prints the status afterwards.
+
+       Options:
+          {BOLD}-b, --backup{RESET}              Create EL backup (.dovi) before conversion.
+          {BOLD}--delete{RESET}                  Delete the original after a successful conversion.
+          {BOLD}--include-simple{RESET}          Also convert Simple FEL files.
+          {BOLD}-t, --temp [path]{RESET}         Write temp files to a faster drive.
+
+  {BOLD}schedule [on|off|show]{RESET}
+       Runs 'auto' every night via a systemd timer ({SCHEDULE_UNIT}.timer).
+       Needs root and systemd (Debian/Ubuntu LXC). Without systemd it prints a cron line.
+       Options given to 'schedule on' (--backup, --delete, --include-simple, --temp)
+       are passed on to 'auto'.
+
+       Options:
+          {BOLD}--time HH:MM{RESET}              Time of day. Default: 03:00.
 
   {BOLD}scan [path] [path2] ...{RESET}
        Scan files or directories to identify format and conversion candidates.
@@ -3792,7 +3828,7 @@ class DoviConvertApp:
     # MEDIA LIBRARY: setup + status
     # =========================================================================
 
-    def resolve_library_dirs(self, explicit: Optional[List[Path]] = None) -> List[Path]:
+    def resolve_library_dirs(self, explicit: Optional[List[Path]] = None, discover: bool = True) -> List[Path]:
         """Folders to work on: explicit paths, else saved folders, else auto-discovered ones."""
         if explicit:
             return explicit
@@ -3802,7 +3838,7 @@ class DoviConvertApp:
         for d in saved:
             if d not in existing:
                 print(f"{MAGENTA}Saved media folder not found (not mounted?): {d}{RESET}")
-        if existing:
+        if existing or not discover:
             return existing
 
         print(f"{MAGENTA}No media folders saved yet. Searching the usual places...{RESET}")
@@ -3952,7 +3988,8 @@ class DoviConvertApp:
         print()
         return 0 if deps_ok else 1
 
-    def cmd_status(self, dirs: List[Path], verbose: bool = False, refresh: bool = False) -> int:
+    def cmd_status(self, dirs: List[Path], verbose: bool = False, refresh: bool = False,
+                   json_out: Optional[Any] = None) -> int:
         """Show how much of the Dolby Vision library is already Profile 8.1."""
         if not dirs:
             print("No media folders to check. Run 'dovi_convert setup' or pass a folder.")
@@ -4027,6 +4064,41 @@ class DoviConvertApp:
             cache.save(keep_paths=seen)
 
         dv_total = counts["p7"] + counts["p8"]
+
+        # Trend since the previous status run
+        history = StatusHistory.load()
+        dirs_key = "|".join(sorted(str(d) for d in dirs))
+        previous = history.get(dirs_key)
+        if not self.abort_requested:
+            history[dirs_key] = {"time": int(time.time()), "p7": counts["p7"], "p8": counts["p8"]}
+            StatusHistory.save(history)
+
+        if json_out is not None:
+            report = {
+                "version": VERSION,
+                "time": int(time.time()),
+                "folders": [str(d) for d in dirs],
+                "files": len(files),
+                "percent_converted": round(counts["p8"] / dv_total * 100, 1) if dv_total else None,
+                "counts": {
+                    "profile8": counts["p8"], "profile7": counts["p7"], "dolby_vision_other": counts["dv_other"],
+                    "hdr": counts["hdr"], "sdr": counts["sdr"], "unreadable": counts["error"],
+                },
+                "profile7_bytes": sizes["p7"],
+                "converted_with_backup": converted_by_tool,
+                "previous": previous,
+                "folders_breakdown": [
+                    {"folder": str(k), "profile8": v["p8"], "profile7": v["p7"]}
+                    for k, v in sorted(by_group.items(), key=lambda kv: str(kv[0]))
+                ],
+            }
+            if verbose:
+                report["profile7_files"] = [str(f) for f in p7_files]
+                report["unreadable_files"] = [str(f) for f in error_files]
+            json_out.write(json.dumps(report, indent=2) + "\n")
+            json_out.flush()
+            return 0
+
         print()
         print("=" * 64)
         print(f"{BOLD}DOLBY VISION CONVERSION STATUS{RESET}")
@@ -4073,18 +4145,11 @@ class DoviConvertApp:
                 gpct = g["p8"] / total * 100
                 print(f"  {progress_bar(g['p8'] / total, 20)} {gpct:5.1f} %  {g['p8']:>4}/{total:<4} {group_key}")
 
-        # Trend since the previous status run
-        history = StatusHistory.load()
-        dirs_key = "|".join(sorted(str(d) for d in dirs))
-        previous = history.get(dirs_key)
         if previous and dv_total and not self.abort_requested:
             delta = counts["p8"] - previous.get("p8", 0)
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(previous.get("time", 0)))
             if delta:
                 print(f"\n  Since last check ({when}): {'+' if delta > 0 else ''}{delta} Profile 8.1 file(s)")
-        if not self.abort_requested:
-            history[dirs_key] = {"time": int(time.time()), "p7": counts["p7"], "p8": counts["p8"]}
-            StatusHistory.save(history)
 
         if verbose and p7_files:
             print()
@@ -4105,6 +4170,156 @@ class DoviConvertApp:
         if cached_hits:
             print(f"  {cached_hits} file(s) taken from cache (use --refresh to re-read all).")
         print()
+        return 0
+
+    # =========================================================================
+    # AUTOMATIC CONVERSION: auto + schedule
+    # =========================================================================
+
+    def cmd_auto(self, dirs: List[Path], settle_minutes: int = AUTO_SETTLE_MINUTES) -> int:
+        """Unattended run: convert every safe Profile 7 file in the saved folders, then show status.
+
+        - Never prompts (implies --yes; Simple FEL files are skipped unless --include-simple).
+        - Skips files changed in the last `settle_minutes` (still being copied/imported).
+        - Only one run at a time (lock file).
+        """
+        if not dirs:
+            print(f"{RED}No media folders saved. Run 'dovi_convert setup' first.{RESET}")
+            return 1
+
+        import fcntl
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        lock_fh = open(AUTO_LOCK_FILE, "w")
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(f"{MAGENTA}Another automatic run is still busy. Exiting.{RESET}")
+            return 0
+
+        try:
+            self.config.auto_yes = True
+            print(f"{BLUE}{BOLD}dovi_convert auto{RESET} - {time.strftime('%Y-%m-%d %H:%M')}")
+            print(f"Folders: {', '.join(str(d) for d in dirs)}")
+
+            files = self.collect_inputs([str(d) for d in dirs], "convert", LIBRARY_RECURSIVE_DEPTH)
+            cutoff = time.time() - settle_minutes * 60
+            ready, settling = [], 0
+            for f in files:
+                try:
+                    if f.stat().st_mtime > cutoff:
+                        settling += 1
+                        continue
+                except OSError:
+                    continue
+                ready.append(f)
+            if settling:
+                print(f"{MAGENTA}Skipping {settling} file(s) changed in the last {settle_minutes} min "
+                      f"(probably still copying).{RESET}")
+
+            if ready:
+                self.cmd_batch(LIBRARY_RECURSIVE_DEPTH, ready, dirs)
+            else:
+                print("No files to check.")
+
+            print()
+            return self.cmd_status(dirs)
+        finally:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
+
+    def cmd_schedule(self, action: str, at_time: Optional[str], forward_flags: List[str]) -> int:
+        """Install, remove or show a systemd timer that runs `dovi_convert auto` every night."""
+        action = action or "show"
+        unit_dir = Path("/etc/systemd/system")
+        service = unit_dir / f"{SCHEDULE_UNIT}.service"
+        timer = unit_dir / f"{SCHEDULE_UNIT}.timer"
+        has_systemd = Path("/run/systemd/system").is_dir() and shutil.which("systemctl") is not None
+        exe = shutil.which("dovi_convert") or f"{sys.executable} {Path(sys.argv[0]).resolve()}"
+
+        if action == "show":
+            if not has_systemd:
+                print("systemd is not running here. Use cron instead, e.g. (crontab -e):")
+                print(f"  0 3 * * *  {exe} auto >> {CACHE_DIR / 'auto.log'} 2>&1")
+                return 0
+            if not timer.exists():
+                print("No schedule set. Turn it on with: dovi_convert schedule on [--time 03:00]")
+                return 0
+            print(f"{BOLD}Schedule{RESET} ({timer})")
+            for line in timer.read_text().splitlines():
+                if line.startswith("OnCalendar="):
+                    print(f"  Runs: {line.split('=', 1)[1]}")
+            for line in service.read_text().splitlines() if service.exists() else []:
+                if line.startswith("ExecStart="):
+                    print(f"  Command: {line.split('=', 1)[1]}")
+            subprocess.run(["systemctl", "list-timers", "--no-pager", f"{SCHEDULE_UNIT}.timer"])
+            print(f"  Log: journalctl -u {SCHEDULE_UNIT}.service")
+            return 0
+
+        if action not in ("on", "off"):
+            print("Usage: dovi_convert schedule [on|off|show] [--time HH:MM]")
+            return 1
+        if not has_systemd:
+            print(f"{RED}systemd is not running here.{RESET} Add a cron job instead (crontab -e):")
+            print(f"  0 3 * * *  {exe} auto {' '.join(forward_flags)} >> {CACHE_DIR / 'auto.log'} 2>&1")
+            return 1
+        if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+            print(f"{RED}Run as root to change the schedule.{RESET}")
+            return 1
+
+        if action == "off":
+            subprocess.run(["systemctl", "disable", "--now", f"{SCHEDULE_UNIT}.timer"], capture_output=True)
+            for unit in (timer, service):
+                unit.unlink(missing_ok=True)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+            print(f"{GREEN}Automatic conversion turned off.{RESET}")
+            return 0
+
+        at_time = at_time or "03:00"
+        if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", at_time):
+            print(f"{RED}Error: --time must be HH:MM (24h), e.g. 03:00{RESET}")
+            return 1
+        if not MediaLibrary.saved_dirs():
+            print(f"{RED}No media folders saved. Run 'dovi_convert setup' first.{RESET}")
+            return 1
+
+        exec_line = " ".join([exe, "auto"] + forward_flags)
+        service.write_text(
+            "[Unit]\n"
+            "Description=dovi_convert: convert Dolby Vision Profile 7 files to 8.1\n"
+            "After=local-fs.target remote-fs.target network-online.target\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            f"Environment=HOME={Path.home()}\n"
+            "Environment=NO_COLOR=1\n"
+            f"ExecStart={exec_line}\n"
+            "Nice=10\n"
+            "IOSchedulingClass=idle\n"
+        )
+        timer.write_text(
+            "[Unit]\n"
+            "Description=Run dovi_convert auto every night\n\n"
+            "[Timer]\n"
+            f"OnCalendar=*-*-* {at_time}:00\n"
+            "Persistent=true\n"
+            "RandomizedDelaySec=5min\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        )
+        subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+        result = subprocess.run(["systemctl", "enable", "--now", f"{SCHEDULE_UNIT}.timer"],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"{RED}Could not enable the timer:{RESET} {result.stderr.strip()}")
+            return 1
+        print(f"{GREEN}Automatic conversion is on: every day at {at_time}.{RESET}")
+        print(f"  Command: {exec_line}")
+        print(f"  Run now:  systemctl start {SCHEDULE_UNIT}.service")
+        print(f"  Log:      journalctl -u {SCHEDULE_UNIT}.service")
+        if "--delete" not in forward_flags:
+            print(f"  {MAGENTA}Note:{RESET} originals are kept as *.mkv.bak.dovi_convert, which needs free space")
+            print("        for a full copy per file. Add --backup --delete to keep only the small .dovi EL backup.")
         return 0
 
     def cmd_cleanup(self, recursive: bool = False) -> None:
@@ -4474,7 +4689,7 @@ class DoviConvertApp:
 COMMAND_FLAGS = {
     cmd: {f.field for f in FLAGS if cmd in f.commands}
     for cmd in ["convert", "scan", "inspect", "cleanup", "update-check", "backup", "restore",
-                "setup", "status"]
+                "setup", "status", "auto", "schedule"]
 }
 COMMAND_FLAGS["help"] = set()  # help takes no flags
 
@@ -4536,6 +4751,8 @@ def parse_args(argv: List[str]) -> ParsedArgs:
                         setattr(parsed, flag.field, Path(value))
                     elif flag.field == "backup_source":
                         parsed.backup_source = value
+                    elif flag.field == "schedule_time":
+                        parsed.schedule_time = value
                     elif flag.field == "recursive":
                         parsed.recursive = True
                         try:
@@ -4683,8 +4900,31 @@ def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
         for p in parsed.files:
             print(f"{RED}Error: '{p}' is not a folder.{RESET}")
             return 1
+        if parsed.json:
+            # Machine-readable report on stdout; all notices and progress go to stderr
+            real_stdout = sys.stdout
+            with redirect_stdout(sys.stderr):
+                dirs = app.resolve_library_dirs(parsed.directories)
+                return app.cmd_status(dirs, verbose=parsed.verbose, refresh=parsed.refresh,
+                                      json_out=real_stdout)
         dirs = app.resolve_library_dirs(parsed.directories)
         return app.cmd_status(dirs, verbose=parsed.verbose, refresh=parsed.refresh)
+
+    elif parsed.command == "auto":
+        return app.cmd_auto(app.resolve_library_dirs(parsed.directories, discover=False))
+
+    elif parsed.command == "schedule":
+        action = parsed.files[0].name if parsed.files else ""
+        forward = []
+        if parsed.create_backup:
+            forward.append("--backup")
+        if parsed.delete_backup:
+            forward.append("--delete")
+        if parsed.include_simple:
+            forward.append("--include-simple")
+        if parsed.temp_dir:
+            forward += ["--temp", str(parsed.temp_dir.resolve())]
+        return app.cmd_schedule(action, parsed.schedule_time, forward)
 
     elif parsed.command == "scan":
         if parsed.library:
@@ -4831,7 +5071,7 @@ def main() -> None:
     # - setup handles dependencies itself
     # - status only needs mediainfo
     # - help/usage/update-check need nothing
-    if parsed.command in ("setup", "help", "", "update-check"):
+    if parsed.command in ("setup", "help", "", "update-check", "schedule"):
         missing = []
     elif parsed.command == "status":
         missing = DependencyManager.find_missing(DependencyManager.STATUS_DEPS)

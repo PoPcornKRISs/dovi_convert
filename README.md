@@ -139,6 +139,18 @@ dovi_convert scan --library --candidates   # what can be converted
 dovi_convert convert --library             # convert all safe files
 ```
 
+### Convert automatically every night
+
+```bash
+dovi_convert schedule on --time 03:00      # systemd timer running `dovi_convert auto`
+dovi_convert schedule                      # show the schedule
+dovi_convert schedule off
+```
+
+`auto` converts every safe Profile 7 file in the saved folders without asking (Complex FEL and Simple FEL files are skipped, unless `--include-simple`), skips files changed in the last 30 minutes, never runs twice at once, and prints the status at the end. Logs: `journalctl -u dovi_convert-auto.service`. Originals are kept as `*.mkv.bak.dovi_convert`; use `schedule on --backup --delete` to keep only the small `.dovi` EL backup instead.
+
+For dashboards or Home Assistant: `dovi_convert status --json`.
+
 ## Basic Usage
 
 ```bash

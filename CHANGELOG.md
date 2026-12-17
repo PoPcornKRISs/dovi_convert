@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`setup` command:** Checks the system (OS, LXC/Docker detection, CPU) and lists installed tools with versions, installs missing ones and finds media folders automatically. Saved to `~/.config/dovi_convert/config.json` (override with `DOVI_CONVERT_MEDIA_DIRS`).
 - **`status` command:** Shows how many percent of the Dolby Vision files are already Profile 8.1, with a per-folder breakdown, the change since the last run and an optional list of remaining Profile 7 files (`-v`). Fast MediaInfo-only check with a per-file cache (`--refresh` to bypass).
+- **`auto` command:** Unattended conversion of the saved folders (no prompts, skips Simple/Complex FEL, skips files changed in the last 30 minutes, lock against overlapping runs), followed by the status.
+- **`schedule on|off|show`:** Nightly `auto` run via a systemd timer (`--time HH:MM`); prints a cron line where systemd is not available.
+- **`status --json`:** Machine-readable status for dashboards and scripts.
 - **`--library` / `-L`** for `scan` and `convert`: use the saved media folders (recursive) instead of typing paths.
 - **`install_lxc.sh`:** One-shot installer for Proxmox LXC containers (Debian/Ubuntu).
 - **Dependency installer:** Installs `dovi_tool` from its GitHub releases when no package exists (no Homebrew needed), works as root without `sudo`, and refreshes apt package lists first (fresh LXC templates have none).
