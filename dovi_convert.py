@@ -1852,8 +1852,13 @@ class WebUI:
                 if url.path == "/":
                     key = parse_qs(url.query).get("key", [""])[0]
                     if key and key == ui.token:
-                        cookie = f"dovi_key={ui.token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict"
-                        self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": cookie})
+                        # Serve the page directly instead of redirecting: a link opened from
+                        # another app is a cross-site navigation, and browsers drop a Strict
+                        # cookie on the redirected request, which showed the locked page.
+                        # The page's script removes ?key from the address bar.
+                        cookie = f"dovi_key={ui.token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax"
+                        self._send(200, WEB_HTML.encode("utf-8"), "text/html; charset=utf-8",
+                                   {"Set-Cookie": cookie, "Referrer-Policy": "no-referrer"})
                         return
                     if not self._authorized():
                         self._send(401, WEB_LOCKED_HTML.encode("utf-8"), "text/html; charset=utf-8")
@@ -1999,7 +2004,11 @@ WEB_LOCKED_HTML = """<!doctype html><html lang="nb"><head><meta charset="utf-8">
 <body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0D12;color:#E8EAF0;font-family:system-ui,sans-serif">
 <div style="max-width:420px;padding:24px;line-height:1.5"><h1 style="font-size:22px">dovi_convert</h1>
 <p>Åpne lenken som <code>dovi_convert web</code> skrev ut (den slutter på <code>?key=…</code>).
-Finner du den ikke, kjør <code>dovi_convert web --show-link</code> i containeren.</p></div></body></html>"""
+Finner du den ikke, kjør <code>dovi_convert web --show-link</code> i containeren.</p>
+<form method="get" action="/" style="display:flex;gap:8px;margin-top:16px">
+<input name="key" placeholder="Nøkkel" autocomplete="off" style="flex:1;padding:10px;border-radius:8px;border:1px solid #2A2F3A;background:#12151C;color:#E8EAF0">
+<button style="padding:10px 16px;border-radius:8px;border:0;background:#8B5CF6;color:#fff">Logg inn</button></form>
+</div></body></html>"""
 
 WEB_HTML = r"""<!doctype html>
 <html lang="nb">
@@ -2158,6 +2167,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script>
+if(location.search.indexOf("key=")>=0){history.replaceState(null,"",location.pathname);}
 (function(){
   var $=function(id){return document.getElementById(id)};
   var draft=null, dirty=false, last=null;
