@@ -1,3 +1,6 @@
+> [!NOTE]
+> **This is a fork** of [cryptochrome/dovi_convert](https://github.com/cryptochrome/dovi_convert) (paused upstream, see below), extended for a **Proxmox LXC + NAS + Jellyfin** setup: one-command install, automatic media folder discovery, a conversion status in percent, nightly or continuous automatic conversion, a web interface and Jellyfin integration. Jump to [Proxmox LXC: Automatic Setup](#proxmox-lxc-automatic-setup) and the [command overview](#command-overview).
+
 ## Development Paused
 
 **Development is paused for now.** With [AetherEngine](https://github.com/superuser404notfound/AetherEngine) and players such as [Rivulet](https://github.com/l984-451/Rivulet) adding Dolby Vision Profile 7 FEL playback, I no longer have a personal need to convert my files to Profile 8.1. And that personal need was the driver behind dovi_convert.
@@ -125,6 +128,13 @@ Already have the script? Just run `dovi_convert setup` (or `dovi_convert setup /
 
 **Unprivileged LXC with a NAS mount:** converting needs write access to the media folders (the original is renamed and the new file is written next to it). Root in an unprivileged container is uid 100000 on the host, so NAS files often show up as `nobody` and are read-only. `setup` checks this and explains the fix.
 
+### Recommended first run
+
+1. Install and run `setup` (above). Fix anything it marks with ✗ (tools, write access).
+2. Try one film by hand, keeping a restorable backup: `dovi_convert convert /mnt/media/Movies/Film/Film.mkv --backup`.
+3. Check that it plays in Jellyfin, then test the backup: `dovi_convert restore /mnt/media/Movies/Film/Film.mkv` (writes `Film.restored.mkv`).
+4. When happy: `dovi_convert web --install` and pick the schedule and backup type on the web page, or use `dovi_convert schedule on --backup --delete` from the terminal.
+
 ### How much is converted?
 
 ```bash
@@ -145,6 +155,7 @@ dovi_convert convert --library             # convert all safe files
 
 ```bash
 dovi_convert schedule on --time 03:00      # systemd timer running `dovi_convert auto`
+dovi_convert schedule on --every 30        # or every 30 minutes, to pick up new files
 dovi_convert schedule                      # show the schedule
 dovi_convert schedule off
 ```
@@ -170,6 +181,44 @@ dovi_convert jellyfin --path-map /mnt/media=/media                     # if Jell
 ```
 
 After every run that converted files, Jellyfin is told to re-read exactly those files, so they show up and play as Dolby Vision at once. Before a converted file replaces the original, it is also checked to be detected as Dolby Vision Profile 8.1 and to still have every audio track, subtitle and chapter; if not, the original stays untouched. Backup files (`.bak.dovi_convert`, `.dovi`) are not media files, so Jellyfin ignores them.
+
+### Backups and restore
+
+What is removed during conversion is the Enhancement Layer (EL). The Dolby Vision dynamic metadata (RPU) stays in the converted file. You choose how the original is kept (on the web page, or with these flags on `convert`, `auto` and `schedule on`):
+
+| Choice | Flags | What is kept | Extra space |
+|---|---|---|---|
+| Whole original (default) | none | `Film.mkv.bak.dovi_convert`, a full copy | ~100 % of the file |
+| Enhancement layer only | `--backup --delete` | `Film.dovi` archive, original deleted | ~10–15 % of the file |
+| No backup | `--delete` | nothing, cannot be undone | 0 |
+
+`dovi_convert restore Film.mkv` rebuilds the Profile 7 file from the converted file and `Film.dovi`. `dovi_convert cleanup -r` deletes old `.bak.dovi_convert` copies.
+
+### Safety checks
+
+- **Complex FEL** files (where the EL changes brightness) are never converted automatically; Simple FEL only with `--include-simple`.
+- **Playback check:** the new file must be detected as Dolby Vision Profile 8.1 and keep every audio track, subtitle and chapter, otherwise the original is left untouched.
+- **Free space** is checked before each file; **write access** to the media folders is checked by `setup` and `auto`.
+- `auto` skips files changed in the last 30 minutes (still copying) and never runs twice at the same time.
+- FEL scan verdicts are **cached** per file, so re-scans are instant (`--refresh` to re-analyze).
+
+### Command overview
+
+| Command | What it does |
+|---|---|
+| `setup [dir]` | Check system, install tools, find and save media folders, connect Jellyfin |
+| `status [-v] [--json]` | Percent of Dolby Vision files that are Profile 8.1, per folder |
+| `scan --library [--candidates]` | Analyze the saved folders (FEL complexity) |
+| `convert --library` / `convert <file\|dir>` | Convert safe files |
+| `auto` | Unattended conversion of the saved folders (used by the schedule) |
+| `schedule on\|off\|show [--time HH:MM \| --every MIN]` | Nightly or frequent automatic runs (systemd timer) |
+| `web [--install]` | Web interface on port 8090 |
+| `jellyfin [--url --api-key --path-map --off]` | Connect Jellyfin |
+| `backup <file>` / `restore <file>` | Save the EL as `.dovi` / rebuild Profile 7 |
+| `inspect <file>` | Full frame-by-frame FEL check |
+| `cleanup [-r]` | Delete `.bak.dovi_convert` copies |
+
+Full details: `dovi_convert help`.
 
 ## Basic Usage
 
