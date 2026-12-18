@@ -1644,10 +1644,31 @@ class WebUI:
     # ---- hook: convert one new file -------------------------------------
 
     def enqueue_hook(self, body: Dict[str, Any]) -> Tuple[bool, str]:
-        """Accept {"path": "..."} / {"paths": [...]} or a Jellyfin webhook ({"ItemId": "..."})."""
+        """Accept {"path": "..."} / {"paths": [...]}, a Jellyfin webhook ({"ItemId": "..."}) or a
+        Mediarium media-server webhook ({"source": "mediarium", "event": "refresh", "folders": [...]})."""
+        if body.get("event") == "test":
+            return True, "dovi_convert mottok testen."
         if self.settings().get("mode") != "new":
             return True, "Ignorert: «Ny film» er ikke valgt på nettsiden."
         paths: List[str] = []
+        if isinstance(body.get("folders"), list):
+            # Mediarium: folders that just got an import. Only video kinds; an empty list
+            # means "scan everything", which the nightly run already covers.
+            if body.get("kind") not in (None, "movie", "tv", "show", "episode"):
+                return True, "Ignorert (ikke film eller serie)."
+            roots = [d.resolve() for d in MediaLibrary.saved_dirs()]
+            for folder in body["folders"]:
+                if not isinstance(folder, str) or not folder.startswith("/"):
+                    continue
+                try:
+                    fp = Path(folder).resolve()
+                except OSError:
+                    continue
+                if not fp.is_dir() or not any(fp == r or r in fp.parents for r in roots):
+                    continue
+                paths.extend(str(f) for f in MediaLibrary.iter_media_files(fp, max_depth=3))
+            if not paths:
+                return True, "Ingen MKV-filer i mappene (sjekk mappe-oversettelsen i Mediarium)."
         if isinstance(body.get("path"), str):
             paths.append(body["path"])
         if isinstance(body.get("paths"), list):
@@ -1852,7 +1873,10 @@ class WebUI:
                 url = urlparse(self.path)
                 if url.path == "/api/hook":
                     # Called by Jellyfin's Webhook plugin or a script: key in the URL or a header
-                    key = parse_qs(url.query).get("key", [""])[0] or self.headers.get("X-Api-Key", "")
+                    auth = self.headers.get("Authorization", "")
+                    bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+                    key = (parse_qs(url.query).get("key", [""])[0] or self.headers.get("X-Api-Key", "")
+                           or bearer)
                     if key != ui.token:
                         self._json(401, {"error": "unauthorized"})
                         return
@@ -2108,8 +2132,12 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
         <div id="timerow" style="display:flex;align-items:center;gap:12px"><label for="time" class="muted">Klokkeslett</label><input type="time" id="time" value="03:00"></div>
         <div class="muted" id="modehelp"></div>
         <div id="hookbox" style="display:none;padding:14px;border-radius:12px;background:#0F1218;border:1px solid var(--line);font-size:13px;line-height:1.5">
-          <b style="font-weight:500">Oppsett i Jellyfin (én gang):</b> Dashboard › Plugins › Katalog › installer <i>Webhook</i>. Legg til <i>Generic Destination</i> med URL-en under, huk av for <i>Item Added</i> og <i>Send All Properties</i>.
-          <div style="display:flex;gap:8px;margin-top:8px;align-items:center"><code id="hookurl" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line)"></code><button class="btn" type="button" id="copyhook" style="height:36px">Kopier</button></div>
+          <b style="font-weight:500">Mediarium (anbefalt):</b> Settings › Media servers and apps › Media servers › Add a media server › <i>Webhook</i>. Adresse og token under. Ser Mediarium filmene på en annen sti enn denne containeren (f.eks. <code>/movies</code>), legg inn <i>Folder mapping</i> til stien her (f.eks. <code>/mnt/media/Filmer</code>).
+          <div style="display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;margin-top:8px;align-items:center">
+            <span class="muted">Adresse</span><code id="hookaddr" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line)"></code><button class="btn" type="button" data-copy="hookaddr" style="height:36px">Kopier</button>
+            <span class="muted">Token</span><code id="hooktoken" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line)"></code><button class="btn" type="button" data-copy="hooktoken" style="height:36px">Kopier</button>
+          </div>
+          <div style="margin-top:10px"><b style="font-weight:500">Eller Jellyfin:</b> Webhook-plugin › <i>Generic Destination</i> med <code id="hookurl" style="word-break:break-all"></code>, huk av <i>Item Added</i> og <i>Send All Properties</i>.</div>
         </div>
       </div>
       <div style="display:flex;flex-direction:column;gap:10px" role="radiogroup" aria-label="Backup av originalen" id="backup">
@@ -2133,7 +2161,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
 (function(){
   var $=function(id){return document.getElementById(id)};
   var draft=null, dirty=false, last=null;
-  var MODE_HELP={manual:'Ingenting skjer før du trykker Start konvertering.',night:'Konverterer trygge filer hver natt. Filer som fortsatt kopieres hoppes over.',new:'Når Jellyfin legger til en ny film, konverteres akkurat den filen. Klokkeslettet er en nattlig kjøring som fanger opp det som eventuelt ble glemt.'};
+  var MODE_HELP={manual:'Ingenting skjer før du trykker Start konvertering.',night:'Konverterer trygge filer hver natt. Filer som fortsatt kopieres hoppes over.',new:'Når Mediarium (eller Jellyfin) melder om en ny film, konverteres akkurat den filen. Klokkeslettet er en nattlig kjøring som fanger opp det som eventuelt ble glemt.'};
   function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
   function gb(b){if(b==null)return '';var t=b/1099511627776;return t>=1?t.toFixed(1).replace('.',',')+' TB':(b/1073741824).toFixed(0)+' GB'}
   function hm(ts){var d=new Date(ts*1000),n=new Date();var t=d.toLocaleTimeString('nb-NO',{hour:'2-digit',minute:'2-digit'});return d.toDateString()===n.toDateString()?t:d.toLocaleDateString('nb-NO',{day:'numeric',month:'short'})+' '+t}
@@ -2158,7 +2186,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
   $('run').onclick=function(){post('/api/run')};
   $('stop').onclick=function(){post('/api/stop')};
   $('scan').onclick=function(){post('/api/refresh')};
-  $('copyhook').onclick=function(){var t=$('hookurl').textContent;if(navigator.clipboard){navigator.clipboard.writeText(t).then(function(){toast('Kopiert')})}else{toast(t)}};
+  Array.prototype.forEach.call(document.querySelectorAll('[data-copy]'),function(btn){btn.onclick=function(){var t=$(btn.dataset.copy).textContent;if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(function(){toast('Kopiert')})}else{var r=document.createRange();r.selectNodeContents($(btn.dataset.copy));var sel=getSelection();sel.removeAllRanges();sel.addRange(r);try{document.execCommand('copy');toast('Kopiert')}catch(e){toast(t)}}}});
 
   function render(d){
     last=d;
@@ -2177,7 +2205,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
     $('leftsub').textContent=c?(d.complex_known?d.complex_known+' av dem er Complex FEL og hoppes over':'Profile 7-filer som ikke er konvertert')+(st.profile7_bytes?' · '+gb(st.profile7_bytes):''):'';
     var s=d.settings;
     $('next').textContent=s.mode==='manual'?'Manuelt':s.time;
-    $('hookurl').textContent=location.origin+'/api/hook?key='+d.hook_key;
+    $('hookurl').textContent=location.origin+'/api/hook?key='+d.hook_key;$('hookaddr').textContent=location.origin+'/api/hook';$('hooktoken').textContent=d.hook_key;
     var free=d.folders.length&&d.folders[0].free!=null?gb(d.folders[0].free)+' ledig':'';
     $('nextsub').textContent=[d.next_run?('neste: '+d.next_run.replace(/^\w+ /,'').replace(/:\d\d \w+$/,'')):'',free].filter(Boolean).join(' · ');
     $('sub').textContent=(d.refreshing?'Sjekker biblioteket nå…':'Dolby Vision-biblioteket ditt')+(st?' · sist sjekket '+hm(st.time):'');
@@ -2686,9 +2714,10 @@ class HelpText:
           {BOLD}-t, --temp [path]{RESET}         Write temp files to a faster drive.
 
   {BOLD}web{RESET}
-       Also takes POST /api/hook?key=<key> with {{"path": "/mnt/media/.../film.mkv"}} or a
-       Jellyfin Webhook plugin call (Item Added, Send All Properties) when the web page's
-       "Ny film" mode is on: that one file is converted 2 minutes later.
+       Also takes POST /api/hook (key as ?key=, X-Api-Key or "Authorization: Bearer") with
+       {{"path": "/mnt/media/.../film.mkv"}}, a Mediarium media-server Webhook (folders of
+       a new import) or a Jellyfin Webhook plugin call (Item Added, Send All Properties)
+       when the web page's "Ny film" mode is on: those files are converted 2 minutes later.
        Starts the web interface on port {WEB_DEFAULT_PORT}: percent converted, per-folder progress,
        the running conversion, recent activity and the run settings (when to run,
        backup type, Simple FEL), plus Start/Stop buttons. Prints a link with a login
