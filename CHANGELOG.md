@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Web interface** (`dovi_convert web [--install]`): status ring, per-folder progress, running job with Stop, recent activity, system/tool/write-access card, and run settings (manual / nightly at a time / every 30 min, backup type, Simple FEL) that set up the schedule. Login with a key link, stored as an HttpOnly cookie. Standard library only.
 - **`schedule --every MIN`:** run `auto` every N minutes (picks up new files soon after they are copied in).
 - **Quieter logs:** spinners no longer animate when output is not a terminal (systemd journal, log files).
+- **New films via Jellyfin:** `POST /api/hook` on the web service accepts a Jellyfin Webhook plugin call (Item Added) or `{"path": ...}` and converts just that file; the web page's mode *Ny film* sets it up (plus a nightly catch-up run). `auto` also takes files.
+- **Lighter on resources:** `auto` skips files whose cached format isn't Profile 7 or whose cached verdict is Complex FEL without opening them; the web page polls adaptively and pauses in hidden tabs; NAS/Jellyfin checks run at most every 10 minutes; the library is re-read only after runs, on demand and once a day.
 - **`--library` / `-L`** for `scan` and `convert`: use the saved media folders (recursive) instead of typing paths.
 - **`install_lxc.sh`:** One-shot installer for Proxmox LXC containers (Debian/Ubuntu).
 - **Dependency installer:** Installs `dovi_tool` from its GitHub releases when no package exists (no Homebrew needed), works as root without `sudo`, and refreshes apt package lists first (fresh LXC templates have none).

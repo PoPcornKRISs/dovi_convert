@@ -98,6 +98,7 @@ LIBRARY_RECURSIVE_DEPTH = 10
 
 # Automatic conversion (auto / schedule)
 AUTO_SETTLE_MINUTES = 30          # skip files modified more recently than this
+HOOK_SETTLE_MINUTES = 2           # same, for single files announced by a hook
 AUTO_LOCK_FILE = CACHE_DIR / "auto.lock"
 SCHEDULE_UNIT = "dovi_convert-auto"
 WEB_DEFAULT_PORT = 8090
@@ -1408,6 +1409,25 @@ class Jellyfin:
             return False, f"no answer ({e.__class__.__name__}: {e})"
 
     @staticmethod
+    def item_path(item_id: str) -> Optional[str]:
+        """Local path of a Jellyfin item (path map applied in reverse), or None."""
+        if not Jellyfin.configured() or not re.fullmatch(r"[0-9a-fA-F-]{8,64}", item_id):
+            return None
+        try:
+            _, data = Jellyfin._request("GET", f"/Items?ids={item_id}&fields=Path&recursive=true")
+        except Exception:
+            return None
+        items = (data or {}).get("Items") or []
+        path = items[0].get("Path") if items else None
+        if not path:
+            return None
+        for local, remote in sorted(Jellyfin.settings()["path_map"].items(), key=lambda kv: -len(kv[1])):
+            remote = remote.rstrip("/")
+            if path == remote or path.startswith(remote + "/"):
+                return local.rstrip("/") + path[len(remote):]
+        return path
+
+    @staticmethod
     def find_local() -> Optional[str]:
         """Return the address of a Jellyfin server running on this machine, if any."""
         for url in ("http://127.0.0.1:8096",):
@@ -1464,7 +1484,8 @@ class WebUI:
     """
 
     SERVICE_UNIT = "dovi_convert-web"
-    STATUS_INTERVAL = 15 * 60  # seconds between automatic status refreshes
+    SLOW_TTL = 600             # seconds between the slower checks (NAS write test, Jellyfin, tools)
+    DAILY_REFRESH_HOUR = 5     # local hour for the once-a-day status refresh
 
     def __init__(self, host: str, port: int):
         self.host = host
@@ -1477,6 +1498,11 @@ class WebUI:
         self.job: Optional[subprocess.Popen] = None
         self.job_started = 0
         self.job_log = CACHE_DIR / "web_job.log"
+        self.slow: Dict[str, Any] = {}
+        self.slow_time = 0.0
+        self.system = {"os": SystemInfo.os_name(), "container": SystemInfo.container_type()}
+        self.hook_queue: List[Path] = []
+        self.hook_event = threading.Event()
         config = MediaLibrary.load_config()
         self.token = config.get("web_token")
         if not self.token:
@@ -1522,7 +1548,8 @@ class WebUI:
         elif mode == "night":
             args = ["schedule", "on", "--time", at] + self.run_flags(settings)
         else:
-            args = ["schedule", "on", "--every", "30"] + self.run_flags(settings)
+            # New files come in through the hook; a nightly run catches anything missed
+            args = ["schedule", "on", "--time", at] + self.run_flags(settings)
         result = subprocess.run(self.exe + args, capture_output=True, text=True, timeout=60,
                                 env=dict(os.environ, NO_COLOR="1"))
         out = ANSI_ESCAPE_RE.sub("", (result.stdout + result.stderr)).strip()
@@ -1587,9 +1614,108 @@ class WebUI:
         return True, "Stopper etter at midlertidige filer er ryddet."
 
     def periodic(self) -> None:
+        """Refresh the status only when something changed, plus once a day.
+
+        Watching the local activity log (written after every converted/failed file, also by
+        the systemd timer's runs) costs nothing; walking the NAS every few minutes would keep
+        its disks awake.
+        """
+        self.refresh_status()
+        last_mtime = self._activity_mtime()
+        last_day = time.strftime("%Y-%m-%d")
         while True:
+            time.sleep(60)
+            mtime = self._activity_mtime()
+            today = time.strftime("%Y-%m-%d")
+            daily_due = today != last_day and time.localtime().tm_hour >= self.DAILY_REFRESH_HOUR
+            if (mtime != last_mtime and not self.job_running() and Activity.get_progress() is None) or daily_due:
+                last_mtime = mtime
+                if daily_due:
+                    last_day = today
+                self.refresh_status()
+
+    @staticmethod
+    def _activity_mtime() -> float:
+        try:
+            return Activity.LOG_FILE.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    # ---- hook: convert one new file -------------------------------------
+
+    def enqueue_hook(self, body: Dict[str, Any]) -> Tuple[bool, str]:
+        """Accept {"path": "..."} / {"paths": [...]} or a Jellyfin webhook ({"ItemId": "..."})."""
+        if self.settings().get("mode") != "new":
+            return True, "Ignorert: «Ny film» er ikke valgt på nettsiden."
+        paths: List[str] = []
+        if isinstance(body.get("path"), str):
+            paths.append(body["path"])
+        if isinstance(body.get("paths"), list):
+            paths.extend(p for p in body["paths"] if isinstance(p, str))
+        item_id = body.get("ItemId") or body.get("itemId") or body.get("item_id")
+        if item_id and not paths:
+            if body.get("ItemType") not in (None, "", "Movie", "Episode", "Video", "MusicVideo"):
+                return True, "Ignorert (ikke en video)."
+            path = Jellyfin.item_path(str(item_id))
+            if not path:
+                return False, "Fant ikke filen for dette Jellyfin-elementet."
+            paths.append(path)
+        if not paths:
+            return False, "Mangler path eller ItemId."
+
+        roots = [d.resolve() for d in MediaLibrary.saved_dirs()]
+        accepted = []
+        for raw in paths:
+            p = Path(raw)
+            if not p.is_absolute() or not MediaLibrary.is_media_file(p.name):
+                continue
+            try:
+                p = p.resolve()
+            except OSError:
+                continue
+            # Only files inside the saved media folders are converted
+            if not any(p == r or r in p.parents for r in roots):
+                continue
+            accepted.append(p)
+        if not accepted:
+            return True, "Ingen MKV-filer i mediemappene å konvertere."
+        with self.lock:
+            for p in accepted:
+                if p not in self.hook_queue:
+                    self.hook_queue.append(p)
+        self.hook_event.set()
+        return True, f"{len(accepted)} fil(er) lagt i kø."
+
+    def hook_worker(self) -> None:
+        """Convert queued files one batch at a time, using the current backup settings."""
+        while True:
+            self.hook_event.wait()
+            time.sleep(HOOK_SETTLE_MINUTES * 60)  # let the copy/import finish
+            with self.lock:
+                batch, self.hook_queue = list(self.hook_queue), []
+                self.hook_event.clear()
+            if not batch:
+                continue
+            settings = self.settings()
+            if settings.get("mode") != "new":
+                continue
+            while True:
+                with self.lock:
+                    busy = self.job_running()
+                if not busy:
+                    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                    with self.lock:
+                        log = open(self.job_log, "w")
+                        self.job = subprocess.Popen(
+                            self.exe + ["auto"] + self.run_flags(settings) + [str(p) for p in batch],
+                            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            env=dict(os.environ, NO_COLOR="1"))
+                        self.job_started = int(time.time())
+                        job = self.job
+                    if job.wait() != 75:  # 75 = another run held the lock: try again
+                        break
+                time.sleep(120)
             self.refresh_status()
-            time.sleep(self.STATUS_INTERVAL)
 
     # ---- state for the page ---------------------------------------------
 
@@ -1606,17 +1732,7 @@ class WebUI:
         with self.lock:
             status, error, refreshing = self.status, self.status_error, self.refreshing
             running = self.job_running()
-        dirs = MediaLibrary.saved_dirs()
-        folders = []
-        for d in dirs:
-            entry = {"path": str(d), "exists": d.is_dir(), "writable": False, "free": None}
-            if entry["exists"]:
-                entry["writable"] = MediaLibrary.write_problem(d) is None
-                try:
-                    entry["free"] = shutil.disk_usage(d).free
-                except OSError:
-                    pass
-            folders.append(entry)
+        slow = self.slow_state()
 
         complex_known = 0
         if status and status.get("profile7_files"):
@@ -1634,10 +1750,6 @@ class WebUI:
             except Exception:
                 pass
 
-        jf = {"configured": Jellyfin.configured(), "ok": False, "name": ""}
-        if jf["configured"]:
-            jf["ok"], jf["name"] = Jellyfin.test()
-
         return {
             "version": VERSION,
             "status": status,
@@ -1648,12 +1760,36 @@ class WebUI:
             "job": {"running": running, "started": self.job_started, "log": log_tail},
             "activity": Activity.recent(8),
             "settings": self.settings(),
-            "next_run": self.next_run(),
-            "folders": folders,
-            "tools_missing": DependencyManager.find_missing(),
-            "system": {"os": SystemInfo.os_name(), "container": SystemInfo.container_type()},
-            "jellyfin": jf,
+            "next_run": slow["next_run"],
+            "folders": slow["folders"],
+            "tools_missing": slow["tools_missing"],
+            "system": self.system,
+            "jellyfin": slow["jellyfin"],
+            "hook_queue": len(self.hook_queue),
+            "hook_key": self.token,
         }
+
+    def slow_state(self, force: bool = False) -> Dict[str, Any]:
+        """Checks that touch the NAS or the network, done at most every SLOW_TTL seconds."""
+        if not force and self.slow and time.time() - self.slow_time < self.SLOW_TTL:
+            return self.slow
+        folders = []
+        for d in MediaLibrary.saved_dirs():
+            entry = {"path": str(d), "exists": d.is_dir(), "writable": False, "free": None}
+            if entry["exists"]:
+                entry["writable"] = MediaLibrary.write_problem(d) is None
+                try:
+                    entry["free"] = shutil.disk_usage(d).free
+                except OSError:
+                    pass
+            folders.append(entry)
+        jf = {"configured": Jellyfin.configured(), "ok": False, "name": ""}
+        if jf["configured"]:
+            jf["ok"], jf["name"] = Jellyfin.test()
+        self.slow = {"folders": folders, "jellyfin": jf, "tools_missing": DependencyManager.find_missing(),
+                     "next_run": self.next_run()}
+        self.slow_time = time.time()
+        return self.slow
 
     # ---- HTTP -----------------------------------------------------------
 
@@ -1712,6 +1848,22 @@ class WebUI:
                 self._send(404, b"Not found", "text/plain")
 
             def do_POST(self):
+                from urllib.parse import urlparse, parse_qs
+                url = urlparse(self.path)
+                if url.path == "/api/hook":
+                    # Called by Jellyfin's Webhook plugin or a script: key in the URL or a header
+                    key = parse_qs(url.query).get("key", [""])[0] or self.headers.get("X-Api-Key", "")
+                    if key != ui.token:
+                        self._json(401, {"error": "unauthorized"})
+                        return
+                    length = min(int(self.headers.get("Content-Length", 0) or 0), 100_000)
+                    try:
+                        body = json.loads(self.rfile.read(length) or b"{}")
+                    except ValueError:
+                        body = {}
+                    ok, msg = ui.enqueue_hook(body if isinstance(body, dict) else {})
+                    self._json(200 if ok else 400, {"ok": ok, "message": msg})
+                    return
                 if not self._authorized():
                     self._json(401, {"error": "unauthorized"})
                     return
@@ -1729,6 +1881,7 @@ class WebUI:
                     ok, msg = True, "Sjekker biblioteket..."
                 elif self.path == "/api/settings":
                     ok, msg = ui.apply_settings(body if isinstance(body, dict) else {})
+                    ui.slow_time = 0  # show the new schedule right away
                 else:
                     self._json(404, {"error": "not found"})
                     return
@@ -1757,6 +1910,7 @@ class WebUI:
             print(f"{RED}Could not listen on {self.host}:{self.port}: {e}{RESET}")
             return 1
         threading.Thread(target=self.periodic, daemon=True).start()
+        threading.Thread(target=self.hook_worker, daemon=True).start()
         print(f"{GREEN}dovi_convert web is running.{RESET} Open this link (it logs you in):")
         hosts = self.local_addresses() if self.host in ("0.0.0.0", "") else [self.host]
         for h in hosts:
@@ -1949,10 +2103,14 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
         <div class="seg" role="radiogroup" aria-label="Når" id="mode">
           <button type="button" role="radio" data-v="manual">Manuelt</button>
           <button type="button" role="radio" data-v="night">Hver natt</button>
-          <button type="button" role="radio" data-v="new">Nye filer</button>
+          <button type="button" role="radio" data-v="new">Ny film</button>
         </div>
         <div id="timerow" style="display:flex;align-items:center;gap:12px"><label for="time" class="muted">Klokkeslett</label><input type="time" id="time" value="03:00"></div>
         <div class="muted" id="modehelp"></div>
+        <div id="hookbox" style="display:none;padding:14px;border-radius:12px;background:#0F1218;border:1px solid var(--line);font-size:13px;line-height:1.5">
+          <b style="font-weight:500">Oppsett i Jellyfin (én gang):</b> Dashboard › Plugins › Katalog › installer <i>Webhook</i>. Legg til <i>Generic Destination</i> med URL-en under, huk av for <i>Item Added</i> og <i>Send All Properties</i>.
+          <div style="display:flex;gap:8px;margin-top:8px;align-items:center"><code id="hookurl" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--line)"></code><button class="btn" type="button" id="copyhook" style="height:36px">Kopier</button></div>
+        </div>
       </div>
       <div style="display:flex;flex-direction:column;gap:10px" role="radiogroup" aria-label="Backup av originalen" id="backup">
         <div style="font-weight:500">Backup av originalen</div>
@@ -1975,7 +2133,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
 (function(){
   var $=function(id){return document.getElementById(id)};
   var draft=null, dirty=false, last=null;
-  var MODE_HELP={manual:'Ingenting skjer før du trykker Start konvertering.',night:'Konverterer trygge filer hver natt. Filer som fortsatt kopieres hoppes over.',new:'Sjekker hvert 30. minutt og tar nye filer 30 minutter etter at de er ferdig kopiert.'};
+  var MODE_HELP={manual:'Ingenting skjer før du trykker Start konvertering.',night:'Konverterer trygge filer hver natt. Filer som fortsatt kopieres hoppes over.',new:'Når Jellyfin legger til en ny film, konverteres akkurat den filen. Klokkeslettet er en nattlig kjøring som fanger opp det som eventuelt ble glemt.'};
   function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
   function gb(b){if(b==null)return '';var t=b/1099511627776;return t>=1?t.toFixed(1).replace('.',',')+' TB':(b/1073741824).toFixed(0)+' GB'}
   function hm(ts){var d=new Date(ts*1000),n=new Date();var t=d.toLocaleTimeString('nb-NO',{hour:'2-digit',minute:'2-digit'});return d.toDateString()===n.toDateString()?t:d.toLocaleDateString('nb-NO',{day:'numeric',month:'short'})+' '+t}
@@ -1987,7 +2145,8 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
     Array.prototype.forEach.call($('mode').children,function(b){b.setAttribute('aria-checked',String(b.dataset.v===s.mode))});
     Array.prototype.forEach.call($('backup').querySelectorAll('.opt'),function(b){b.setAttribute('aria-checked',String(b.dataset.v===s.backup))});
     $('simple').setAttribute('aria-checked',String(!!s.include_simple));
-    $('time').value=s.time; $('timerow').style.display=s.mode==='night'?'flex':'none';
+    $('time').value=s.time; $('timerow').style.display=s.mode==='manual'?'none':'flex';
+    $('hookbox').style.display=s.mode==='new'?'block':'none';
     $('modehelp').textContent=MODE_HELP[s.mode]||'';
   }
   function setDraft(k,v){draft[k]=v;dirty=true;renderSettings()}
@@ -1999,6 +2158,7 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
   $('run').onclick=function(){post('/api/run')};
   $('stop').onclick=function(){post('/api/stop')};
   $('scan').onclick=function(){post('/api/refresh')};
+  $('copyhook').onclick=function(){var t=$('hookurl').textContent;if(navigator.clipboard){navigator.clipboard.writeText(t).then(function(){toast('Kopiert')})}else{toast(t)}};
 
   function render(d){
     last=d;
@@ -2016,7 +2176,8 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
     $('left').textContent=c?c.profile7:'–';
     $('leftsub').textContent=c?(d.complex_known?d.complex_known+' av dem er Complex FEL og hoppes over':'Profile 7-filer som ikke er konvertert')+(st.profile7_bytes?' · '+gb(st.profile7_bytes):''):'';
     var s=d.settings;
-    $('next').textContent=s.mode==='manual'?'Manuelt':(s.mode==='new'?'Hver 30. min':s.time);
+    $('next').textContent=s.mode==='manual'?'Manuelt':s.time;
+    $('hookurl').textContent=location.origin+'/api/hook?key='+d.hook_key;
     var free=d.folders.length&&d.folders[0].free!=null?gb(d.folders[0].free)+' ledig':'';
     $('nextsub').textContent=[d.next_run?('neste: '+d.next_run.replace(/^\w+ /,'').replace(/:\d\d \w+$/,'')):'',free].filter(Boolean).join(' · ');
     $('sub').textContent=(d.refreshing?'Sjekker biblioteket nå…':'Dolby Vision-biblioteket ditt')+(st?' · sist sjekket '+hm(st.time):'');
@@ -2044,8 +2205,12 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.5 ui-monospa
     var fl=d.folders.map(function(f){return '<span class="muted">'+esc(f.path)+' · '+(!f.exists?'<span style="color:var(--bad)">ikke funnet</span>':(f.writable?'skrivbar':'<span style="color:var(--bad)">skrivebeskyttet</span>'))+'</span>'}).join('');
     $('sys').innerHTML='<span class="muted">'+esc((d.system.container?d.system.container.toUpperCase()+' · ':'')+d.system.os)+'</span>'+tools+(fl||'<span class="muted">Ingen mapper lagret – kjør dovi_convert setup</span>');
   }
-  function load(){fetch('/api/state').then(function(r){if(r.status===401){location.reload();return null}return r.json()}).then(function(d){if(d)render(d)}).catch(function(){$('sub').textContent='Mister kontakt med serveren…'})}
-  load();setInterval(load,5000);
+  // Poll every 5 s while something runs, every 30 s otherwise, never while the tab is hidden
+  var timer=null;
+  function schedule(){clearTimeout(timer);if(document.hidden)return;var busy=last&&(last.job.running||last.progress||last.refreshing||last.hook_queue);timer=setTimeout(load,busy?5000:30000)}
+  function load(){fetch('/api/state').then(function(r){if(r.status===401){location.reload();return null}return r.json()}).then(function(d){if(d)render(d)}).catch(function(){$('sub').textContent='Mister kontakt med serveren…'}).then(schedule)}
+  document.addEventListener('visibilitychange',function(){if(!document.hidden)load();else clearTimeout(timer)});
+  load();
 })();
 </script>
 </body>
@@ -2505,8 +2670,10 @@ class HelpText:
           {BOLD}--refresh{RESET}                 Ignore the cache and re-read every file.
           {BOLD}--json{RESET}                    Print the result as JSON (for dashboards/scripts).
 
-  {BOLD}auto{RESET}
-       Unattended conversion of the saved media folders, made for timers/cron.
+  {BOLD}auto [file ...]{RESET}
+       Unattended conversion of the saved media folders (or only the given files),
+       made for timers, cron and hooks. Repeat runs are cheap: files already known
+       (from the cache) to be Profile 8.1, HDR10/SDR or Complex FEL are not opened.
        Never asks questions (like convert -y): converts MEL and safe files,
        skips Complex FEL and Simple FEL (unless --include-simple), skips files
        changed in the last {AUTO_SETTLE_MINUTES} minutes (still copying), and only runs once
@@ -2519,6 +2686,9 @@ class HelpText:
           {BOLD}-t, --temp [path]{RESET}         Write temp files to a faster drive.
 
   {BOLD}web{RESET}
+       Also takes POST /api/hook?key=<key> with {{"path": "/mnt/media/.../film.mkv"}} or a
+       Jellyfin Webhook plugin call (Item Added, Send All Properties) when the web page's
+       "Ny film" mode is on: that one file is converted 2 minutes later.
        Starts the web interface on port {WEB_DEFAULT_PORT}: percent converted, per-folder progress,
        the running conversion, recent activity and the run settings (when to run,
        backup type, Simple FEL), plus Start/Stop buttons. Prints a link with a login
@@ -5319,14 +5489,18 @@ class DoviConvertApp:
     # AUTOMATIC CONVERSION: auto + schedule
     # =========================================================================
 
-    def cmd_auto(self, dirs: List[Path], settle_minutes: int = AUTO_SETTLE_MINUTES) -> int:
-        """Unattended run: convert every safe Profile 7 file in the saved folders, then show status.
+    def cmd_auto(self, dirs: List[Path], only_files: Optional[List[Path]] = None,
+                 settle_minutes: int = AUTO_SETTLE_MINUTES) -> int:
+        """Unattended run: convert every safe Profile 7 file in the saved folders (or only the
+        given files), then show status.
 
         - Never prompts (implies --yes; Simple FEL files are skipped unless --include-simple).
+        - Cheap on repeat runs: files whose format is cached and isn't Profile 7, and files
+          with a cached Complex FEL verdict, are skipped without being opened.
         - Skips files changed in the last `settle_minutes` (still being copied/imported).
         - Only one run at a time (lock file).
         """
-        if not dirs:
+        if not dirs and not only_files:
             print(f"{RED}No media folders saved. Run 'dovi_convert setup' first.{RESET}")
             return 1
 
@@ -5337,46 +5511,87 @@ class DoviConvertApp:
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             print(f"{MAGENTA}Another automatic run is still busy. Exiting.{RESET}")
-            return 0
+            return 75 if only_files else 0  # EX_TEMPFAIL: the hook queue retries later
 
         try:
             self.config.auto_yes = True
             print(f"{BLUE}{BOLD}dovi_convert auto{RESET} - {time.strftime('%Y-%m-%d %H:%M')}")
-            print(f"Folders: {', '.join(str(d) for d in dirs)}")
+
+            if only_files:
+                files = sorted({f for f in only_files if f.is_file() and MediaLibrary.is_media_file(f.name)})
+                print(f"Files: {len(files)}")
+                check_dirs = sorted({f.parent for f in files})
+            else:
+                print(f"Folders: {', '.join(str(d) for d in dirs)}")
+                check_dirs = dirs
 
             writable = []
-            for d in dirs:
+            for d in check_dirs:
                 problem = MediaLibrary.write_problem(d)
                 if problem:
                     print(f"{RED}No write access, skipping folder: {problem}{RESET}")
                 else:
                     writable.append(d)
             if not writable:
-                MediaLibrary.print_write_help(SystemInfo.container_type())
-                return 1
-            dirs = writable
+                if check_dirs:
+                    MediaLibrary.print_write_help(SystemInfo.container_type())
+                    return 1
+                print("No files to check.")
+                return 0
 
-            files = self.collect_inputs([str(d) for d in dirs], "convert", LIBRARY_RECURSIVE_DEPTH)
+            if only_files:
+                files = [f for f in files if f.parent in writable]
+            else:
+                dirs = writable
+                files = []
+                for d in dirs:
+                    files.extend(MediaLibrary.iter_media_files(d))
+
+            # Cheap pre-filter using the caches (no file is opened for known files)
+            status_cache = StatusCache()
+            scan_cache = ScanCache()
             cutoff = time.time() - settle_minutes * 60
-            ready, settling = [], 0
+            ready: List[Path] = []
+            settling = already_ok = complex_known = 0
             for f in files:
                 try:
-                    if f.stat().st_mtime > cutoff:
-                        settling += 1
-                        continue
+                    st = f.stat()
                 except OSError:
                     continue
+                if st.st_mtime > cutoff:
+                    settling += 1
+                    continue
+                category = status_cache.get(f, st)
+                if category is None:
+                    category = self.media.get_hdr_category(f)
+                    if category != "error":
+                        status_cache.put(f, st, category)
+                if category not in ("p7", "error"):
+                    already_ok += 1
+                    continue
+                cached = scan_cache.get(f, st)
+                if cached and cached.get("verdict") == "COMPLEX" and not self.config.force_mode:
+                    complex_known += 1
+                    continue
                 ready.append(f)
+            status_cache.save()
+
+            if already_ok:
+                print(f"{already_ok} file(s) already Profile 8.1 or not Dolby Vision Profile 7.")
+            if complex_known:
+                print(f"{complex_known} Complex FEL file(s) skipped (cached verdict).")
             if settling:
                 print(f"{MAGENTA}Skipping {settling} file(s) changed in the last {settle_minutes} min "
                       f"(probably still copying).{RESET}")
 
             if ready:
-                self.cmd_batch(LIBRARY_RECURSIVE_DEPTH, ready, dirs)
+                self.cmd_batch(LIBRARY_RECURSIVE_DEPTH, sorted(ready), None if only_files else dirs)
             else:
-                print("No files to check.")
+                print("Nothing to convert.")
 
             print()
+            if only_files:
+                return 0
             return self.cmd_status(dirs)
         finally:
             try:
@@ -6142,6 +6357,10 @@ def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
         return app.cmd_status(dirs, verbose=parsed.verbose, refresh=parsed.refresh)
 
     elif parsed.command == "auto":
+        if parsed.files:
+            # Only these files (e.g. from the web hook); settle time is shorter
+            return app.cmd_auto([], only_files=[p.resolve() for p in parsed.files],
+                                settle_minutes=HOOK_SETTLE_MINUTES)
         return app.cmd_auto(app.resolve_library_dirs(parsed.directories, discover=False))
 
     elif parsed.command == "web":
@@ -6158,7 +6377,8 @@ def dispatch_command(app: 'DoviConvertApp', parsed: ParsedArgs) -> int:
         ui = WebUI(parsed.web_host or "0.0.0.0", port)
         if parsed.web_show_link:
             for h in WebUI.local_addresses():
-                print(f"http://{h}:{port}/?key={ui.token}")
+                print(f"Web page:  http://{h}:{port}/?key={ui.token}")
+                print(f"Hook URL:  http://{h}:{port}/api/hook?key={ui.token}")
             return 0
         return ui.serve()
 

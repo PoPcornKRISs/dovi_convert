@@ -155,7 +155,7 @@ dovi_convert convert --library             # convert all safe files
 
 ```bash
 dovi_convert schedule on --time 03:00      # systemd timer running `dovi_convert auto`
-dovi_convert schedule on --every 30        # or every 30 minutes, to pick up new files
+dovi_convert schedule on --every 30        # or every 30 minutes (the Jellyfin hook below is lighter)
 dovi_convert schedule                      # show the schedule
 dovi_convert schedule off
 ```
@@ -170,6 +170,10 @@ For dashboards or Home Assistant: `dovi_convert status --json`.
 dovi_convert web --install     # systemd service on port 8090, starts at boot
 dovi_convert web --show-link   # print the login link again
 ```
+
+**Convert new films as soon as Jellyfin adds them:** choose *Ny film* on the web page, then in Jellyfin install the *Webhook* plugin (Dashboard › Plugins › Catalog), add a *Generic Destination* with the hook URL shown on the page (`http://<lxc-ip>:8090/api/hook?key=…`, also printed by `dovi_convert web --show-link`), tick *Item Added* and *Send All Properties*. Only that file is converted, two minutes later; a nightly run catches anything missed. Any other tool or script can do the same with `curl -X POST -d '{"path":"/mnt/media/…/film.mkv"}' 'http://<lxc-ip>:8090/api/hook?key=…'`.
+
+**Light on resources:** the web service idles at roughly 25–35 MB RAM and ~0 % CPU. It polls every 5 s only while something runs (30 s otherwise, never in a hidden tab), checks the NAS and Jellyfin at most every 10 minutes, and re-reads the library only after a run, on *Skann nå* and once a day, so NAS disks can spin down. Repeat `auto` runs only open files that are new, changed or still Profile 7.
 
 Open the printed link (`http://<lxc-ip>:8090/?key=…`) once on each phone or PC. The page shows the percent converted, progress per folder, the running conversion with a Stop button, recent activity, tools and write access, and lets you choose when it runs (manual, every night at a set time, or every 30 minutes for new files), which backup to keep, and whether Simple FEL files are included. Saving sets up the schedule. Python standard library only, no extra packages. Without systemd: `dovi_convert web` runs it in the foreground.
 
@@ -210,7 +214,7 @@ What is removed during conversion is the Enhancement Layer (EL). The Dolby Visio
 | `status [-v] [--json]` | Percent of Dolby Vision files that are Profile 8.1, per folder |
 | `scan --library [--candidates]` | Analyze the saved folders (FEL complexity) |
 | `convert --library` / `convert <file\|dir>` | Convert safe files |
-| `auto` | Unattended conversion of the saved folders (used by the schedule) |
+| `auto [file …]` | Unattended conversion of the saved folders or given files (used by the schedule and hook) |
 | `schedule on\|off\|show [--time HH:MM \| --every MIN]` | Nightly or frequent automatic runs (systemd timer) |
 | `web [--install]` | Web interface on port 8090 |
 | `jellyfin [--url --api-key --path-map --off]` | Connect Jellyfin |
