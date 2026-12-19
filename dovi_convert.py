@@ -3326,6 +3326,7 @@ class DoviConvertApp:
 
         # Last failure reason (for compact batch mode error tracking)
         self.last_fail_reason: str = ""
+        self.skip_reason: Optional[str] = None
 
         # Track backup archives created during session (for abort message)
         self.backup_archives_created: List[Path] = []
@@ -3908,6 +3909,7 @@ class DoviConvertApp:
                 if mode == "auto":
                     return 2
                 print(f"{RED}Error: Complex FEL detected (not safe to convert. Use -force to override).{RESET}")
+                self.skip_reason = "Complex FEL (not safe to convert)"
                 return 1
         
         # Simple FEL Advisory (skip in batch mode - already handled in pre-flight)
@@ -3917,6 +3919,7 @@ class DoviConvertApp:
             elif self.config.auto_yes:
                 # Safety first: --yes without --include-simple skips Simple FEL
                 print(f"{MAGENTA}[!] Simple FEL detected. Skipping (--yes without --include-simple).{RESET}")
+                self.skip_reason = "Simple FEL (needs --include-simple)"
                 return 1
             else:
                 print(f"{MAGENTA}[!] WARNING: This is a 'Simple FEL' file.{RESET}")
@@ -3928,6 +3931,7 @@ class DoviConvertApp:
                     reply = "n"
                 if reply != "y":
                     print("Conversion cancelled.")
+                    self.skip_reason = "Simple FEL: not confirmed"
                     return 1
         
         # Check if not Profile 7
@@ -4249,12 +4253,16 @@ class DoviConvertApp:
         Activity.set_progress({"file": str(filepath), "name": filepath.name, "index": idx,
                                "total": total, "started": int(time.time()), "pid": os.getpid()})
         res = 130
+        self.skip_reason = None
         try:
             res = self._cmd_convert(filepath, mode, batch_source_dir)
         finally:
             Activity.set_progress(None)
             if res == 0:
                 Activity.log("converted", filepath)
+            elif res == 1 and getattr(self, "skip_reason", None):
+                # Refused or declined on purpose: not a failure.
+                Activity.log("skipped", filepath, self.skip_reason)
             elif res == 1:
                 Activity.log("failed", filepath, self.last_fail_reason)
             elif res == 2:
