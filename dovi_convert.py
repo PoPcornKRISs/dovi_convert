@@ -109,10 +109,12 @@ FREE_SPACE_MARGIN = 512 * 1024 * 1024
 # dovi_tool GitHub releases (used when no package manager provides it)
 DOVI_TOOL_RELEASE_API = "https://api.github.com/repos/quietvoid/dovi_tool/releases/latest"
 
-# Make a user-local dovi_tool (installed by `setup` without root) visible to this process
+# Make tools installed by `setup` visible to this process, also when it starts with a
+# minimal PATH (e.g. `pct exec` from the Proxmox host leaves out /usr/local/bin)
 _LOCAL_BIN = Path.home() / ".local" / "bin"
-if (_LOCAL_BIN / "dovi_tool").exists() and str(_LOCAL_BIN) not in os.environ.get("PATH", "").split(os.pathsep):
-    os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + str(_LOCAL_BIN)
+for _bin in (Path("/usr/local/bin"), _LOCAL_BIN):
+    if (_bin / "dovi_tool").exists() and str(_bin) not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + str(_bin)
 
 # Dependency map: command -> (brew, apt, dnf, pacman)
 DEP_MAP = {
@@ -3243,11 +3245,15 @@ class BackupManager:
                 return 1, None, f"Failed to rebuild FEL: {stderr.decode()}"
 
             # Step 6: Final mux with mkvmerge (video from restored, everything else from original)
-            mkvmerge_cmd = [
-                "mkvmerge", "-o", str(restored_path),
-                str(restored_hevc),
-                "--no-video", str(filepath)
-            ]
+            mkvmerge_cmd = ["mkvmerge", "-o", str(restored_path)]
+            # Raw HEVC has no container timing: pass the frame rate like convert does
+            fps = self.media.get_fps(filepath)
+            try:
+                if fps and float(fps) > 0:
+                    mkvmerge_cmd += ["--default-duration", f"0:{fps}fps"]
+            except ValueError:
+                pass
+            mkvmerge_cmd += [str(restored_hevc), "--no-video", str(filepath)]
 
             if self.media.debug_mode:
                 self.media.log(f"Restore final mux: {' '.join(mkvmerge_cmd)}")

@@ -44,7 +44,11 @@ fi
 ok "python3 $(python3 -c 'import platform; print(platform.python_version())')"
 
 # --- 2. dovi_convert itself ---------------------------------------------------
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "")"
+script_src="${BASH_SOURCE[0]:-}"
+script_dir=""
+if [ -n "$script_src" ] && [ -f "$script_src" ]; then
+    script_dir="$(cd "$(dirname "$script_src")" 2>/dev/null && pwd || echo "")"
+fi
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 if [ -n "$script_dir" ] && [ -f "$script_dir/dovi_convert.py" ]; then
@@ -57,6 +61,10 @@ fi
 python3 -m py_compile "$tmp" 2>/dev/null || fail "Downloaded dovi_convert.py is not valid Python."
 $SUDO install -m 755 "$tmp" "$TARGET"
 ok "$TARGET"
+# `pct exec` from the Proxmox host runs with a PATH without /usr/local/bin
+if [ ! -e /usr/bin/dovi_convert ]; then
+    $SUDO ln -s "$TARGET" /usr/bin/dovi_convert 2>/dev/null || true
+fi
 
 # --- 3. Tools + media folders -------------------------------------------------
 info "Running dovi_convert setup"

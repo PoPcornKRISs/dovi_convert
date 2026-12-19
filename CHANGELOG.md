@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Restore:** passes the frame rate to mkvmerge for the rebuilt video, like convert does.
+- **Web login link:** works when opened from another app (cookie was dropped on the redirect).
+- **Activity log:** declined or refused conversions (Simple FEL not confirmed, Complex FEL) show as skipped, not failed.
+- **LXC:** tools in `/usr/local/bin` are found when started with a minimal PATH (`pct exec`); the installer links `/usr/bin/dovi_convert` and no longer prints `dirname: missing operand` when piped.
+
 ### Added
 - **`setup` command:** Checks the system (OS, LXC/Docker detection, CPU) and lists installed tools with versions, installs missing ones and finds media folders automatically. Saved to `~/.config/dovi_convert/config.json` (override with `DOVI_CONVERT_MEDIA_DIRS`).
 - **`status` command:** Shows how many percent of the Dolby Vision files are already Profile 8.1, with a per-folder breakdown, the change since the last run and an optional list of remaining Profile 7 files (`-v`). Fast MediaInfo-only check with a per-file cache (`--refresh` to bypass).
