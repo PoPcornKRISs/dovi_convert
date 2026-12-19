@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **`auto` and torrents:** files in download folders (`downloads`, `completed`, `torrents`, …) are left alone, and a file hardlinked into two folders is converted only once, under its library name. Converting torrent data would break seeding.
 - **Restore:** passes the frame rate to mkvmerge for the rebuilt video, like convert does.
 - **Web login link:** works when opened from another app (cookie was dropped on the redirect).
 - **Activity log:** declined or refused conversions (Simple FEL not confirmed, Complex FEL) show as skipped, not failed.

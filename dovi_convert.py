@@ -85,6 +85,13 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 MEDIA_SEARCH_ROOTS = ["/mnt", "/media", "/data", "/srv", "/storage", "/share", "/home", "/volume1"]
 
 # Folder names never worth descending into while looking for media
+# Folders where a download client keeps (and seeds) torrent data. Files there are left
+# alone by `auto`: converting them would replace the torrent's data and break seeding.
+# A hardlinked file is the same data as its library name, which is converted instead;
+# after that the download copy is a separate file the client deletes when seeding ends.
+DOWNLOAD_DIR_NAMES = {"downloads", "download", "completed", "complete", "incomplete",
+                      "torrents", "torrent", "seeding", "seed"}
+
 SKIP_DIR_NAMES = {
     "@eaDir", "#recycle", "#snapshot", "$RECYCLE.BIN", "System Volume Information",
     "lost+found", "node_modules", "__pycache__", "proc", "sys", "dev",
@@ -1100,6 +1107,38 @@ class MediaLibrary:
             d for d in dirnames
             if not d.startswith(".") and d not in SKIP_DIR_NAMES
         ]
+
+    @staticmethod
+    def in_download_dir(path: Path) -> bool:
+        return any(part.lower() in DOWNLOAD_DIR_NAMES for part in path.parent.parts)
+
+    @staticmethod
+    def dedupe_hardlinks(files: List[Path]) -> Tuple[List[Path], List[Path]]:
+        """Keep one name per file on disk, and leave out files in download folders
+        (torrent data being seeded). Returns (kept, left_out)."""
+        kept: List[Path] = []
+        left_out: List[Path] = []
+        seen: Dict[Tuple[int, int], Path] = {}
+        linked: List[Tuple[Path, os.stat_result]] = []
+        for f in files:
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            if MediaLibrary.in_download_dir(f):
+                left_out.append(f)
+            elif st.st_nlink > 1:
+                linked.append((f, st))
+            else:
+                kept.append(f)
+        for f, st in linked:
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                left_out.append(f)
+            else:
+                seen[key] = f
+                kept.append(f)
+        return kept, left_out
 
     @staticmethod
     def iter_media_files(root: Path, max_depth: Optional[int] = None) -> Iterator[Path]:
@@ -5599,6 +5638,11 @@ class DoviConvertApp:
                 files = []
                 for d in dirs:
                     files.extend(MediaLibrary.iter_media_files(d))
+
+            files, linked_out = MediaLibrary.dedupe_hardlinks(files)
+            if linked_out:
+                print(f"{BLUE}[i] {len(linked_out)} file(s) in download folders or hardlinked twice left out "
+                      f"(the library copy is converted; converting torrent data would break seeding).{RESET}")
 
             # Cheap pre-filter using the caches (no file is opened for known files)
             status_cache = StatusCache()
