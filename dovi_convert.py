@@ -1669,7 +1669,9 @@ class WebUI:
             mtime = self._activity_mtime()
             today = time.strftime("%Y-%m-%d")
             daily_due = today != last_day and time.localtime().tm_hour >= self.DAILY_REFRESH_HOUR
-            if (mtime != last_mtime and not self.job_running() and Activity.get_progress() is None) or daily_due:
+            # Refresh after every finished file, also during a run: the disks are awake
+            # then anyway, and the status cache makes it a quick walk.
+            if mtime != last_mtime or daily_due:
                 last_mtime = mtime
                 if daily_due:
                     last_day = today
