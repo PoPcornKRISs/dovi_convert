@@ -9,7 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **`auto` and torrents:** files in download folders (`downloads`, `completed`, `torrents`, …) are left alone, and a file hardlinked into two folders is converted only once, under its library name. Converting torrent data would break seeding.
+- **Restore:** passes the frame rate to mkvmerge for the rebuilt video, like convert does.
+- **Web login link:** works when opened from another app (cookie was dropped on the redirect).
+- **Activity log:** declined or refused conversions (Simple FEL not confirmed, Complex FEL) show as skipped, not failed.
+- **LXC:** tools in `/usr/local/bin` are found when started with a minimal PATH (`pct exec`); the installer links `/usr/bin/dovi_convert` and no longer prints `dirname: missing operand` when piped.
+
 ### Added
+- **`setup` command:** Checks the system (OS, LXC/Docker detection, CPU) and lists installed tools with versions, installs missing ones and finds media folders automatically. Saved to `~/.config/dovi_convert/config.json` (override with `DOVI_CONVERT_MEDIA_DIRS`).
+- **`status` command:** Shows how many percent of the Dolby Vision files are already Profile 8.1, with a per-folder breakdown, the change since the last run and an optional list of remaining Profile 7 files (`-v`). Fast MediaInfo-only check with a per-file cache (`--refresh` to bypass).
+- **`auto` command:** Unattended conversion of the saved folders (no prompts, skips Simple/Complex FEL, skips files changed in the last 30 minutes, lock against overlapping runs), followed by the status.
+- **`schedule on|off|show`:** Nightly `auto` run via a systemd timer (`--time HH:MM`); prints a cron line where systemd is not available.
+- **`status --json`:** Machine-readable status for dashboards and scripts.
+- **Scan cache:** FEL analysis verdicts are cached per file (path, size, modification time), so `scan`, `convert` and `auto` don't re-analyze files they have already checked. `--refresh` bypasses the cache.
+- **Write-access check:** `setup` and `auto` test that the media folders are writable and explain the fix for unprivileged LXC containers with a NAS mount (uid 100000 mapping, NFS squash, SMB `uid=`/`gid=` options, `lxc.idmap`). `auto` skips folders it can't write to.
+- **Free space check:** Before each conversion, dovi_convert checks that the source folder (and `--temp` / `--output`) has room for the new file and the extracted video stream, and skips the file with a clear message if not, instead of failing halfway on a full NAS.
+- **Jellyfin:** `dovi_convert jellyfin --url ... --api-key ... [--path-map local=remote]` connects a Jellyfin server (also asked during `setup`). After a run, converted files are sent to Jellyfin (`/Library/Media/Updated`, with a full library scan as fallback), so they appear and play right away.
+- **Playback check:** Before the original is replaced, the new file must be detected as Dolby Vision Profile 8.1 (HDR10 with `--hdr10`) and keep every audio track, subtitle and chapter. Otherwise the conversion is marked failed and the original is left untouched.
+- **Web interface** (`dovi_convert web [--install]`): status ring, per-folder progress, running job with Stop, recent activity, system/tool/write-access card, and run settings (manual / nightly at a time / every 30 min, backup type, Simple FEL) that set up the schedule. Login with a key link, stored as an HttpOnly cookie. Standard library only.
+- **`schedule --every MIN`:** run `auto` every N minutes (picks up new files soon after they are copied in).
+- **Quieter logs:** spinners no longer animate when output is not a terminal (systemd journal, log files).
+- **New films via Mediarium:** the hook understands Mediarium's media-server *Webhook* (`{"source":"mediarium","event":"refresh","kind":"movie","folders":[...]}`, `Authorization: Bearer <key>`), including its test message; only video kinds and folders inside the saved media folders are used.
+- **New films via Jellyfin:** `POST /api/hook` on the web service accepts a Jellyfin Webhook plugin call (Item Added) or `{"path": ...}` and converts just that file; the web page's mode *Ny film* sets it up (plus a nightly catch-up run). `auto` also takes files.
+- **Lighter on resources:** `auto` skips files whose cached format isn't Profile 7 or whose cached verdict is Complex FEL without opening them; the web page polls adaptively and pauses in hidden tabs; NAS/Jellyfin checks run at most every 10 minutes; the library is re-read only after runs, on demand and once a day.
+- **`--library` / `-L`** for `scan` and `convert`: use the saved media folders (recursive) instead of typing paths.
+- **`install_lxc.sh`:** One-shot installer for Proxmox LXC containers (Debian/Ubuntu).
+- **Dependency installer:** Installs `dovi_tool` from its GitHub releases when no package exists (no Homebrew needed), works as root without `sudo`, and refreshes apt package lists first (fresh LXC templates have none).
 - **Docker:** New `UMASK` environment variable to control file creation permissions on bind-mounted volumes. Defaults to `022` (standard Linux: `rw-r--r--`). Set to `000` for UNRAID compatibility (`rw-rw-rw-`, matching UNRAID's shared `nobody:users` model) or `002` for typical NAS / multi-user media setups (`rw-rw-r--`, group-writable).
 - **Docker:** Added support for rootless Docker by allowing `PUID=0` and `PGID=0` when container root maps to unprivileged outer IDs.
 
