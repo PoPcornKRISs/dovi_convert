@@ -1625,6 +1625,44 @@ class WebUI:
 
         threading.Thread(target=work, daemon=True).start()
 
+    @staticmethod
+    def _progress_with_fraction() -> Optional[Dict[str, Any]]:
+        """Progress plus how far the current step has read the source file (0..1).
+
+        Every step reads the original from start to end, so the read position of the
+        process that has it open (from /proc/<pid>/fdinfo) is a good measure."""
+        pr = Activity.get_progress()
+        if not pr or not pr.get("file"):
+            return pr
+        try:
+            target = os.path.realpath(pr["file"])
+            size = os.path.getsize(target)
+            best = 0
+            for pid in os.listdir("/proc"):
+                if not pid.isdigit():
+                    continue
+                fd_dir = f"/proc/{pid}/fd"
+                try:
+                    fds = os.listdir(fd_dir)
+                except OSError:
+                    continue
+                for fd in fds:
+                    try:
+                        if os.readlink(f"{fd_dir}/{fd}") != target:
+                            continue
+                        with open(f"/proc/{pid}/fdinfo/{fd}") as fh:
+                            for line in fh:
+                                if line.startswith("pos:"):
+                                    best = max(best, int(line.split()[1]))
+                                    break
+                    except (OSError, ValueError):
+                        continue
+            if size:
+                pr["fraction"] = round(min(best / size, 1.0), 4)
+        except OSError:
+            pass
+        return pr
+
     def job_running(self) -> bool:
         return self.job is not None and self.job.poll() is None
 
@@ -1820,7 +1858,7 @@ class WebUI:
             "status_error": error,
             "refreshing": refreshing,
             "complex_known": complex_known,
-            "progress": Activity.get_progress(),
+            "progress": self._progress_with_fraction(),
             "job": {"running": running, "started": self.job_started, "log": log_tail},
             "activity": Activity.recent(8),
             "settings": self.settings(),
@@ -2267,7 +2305,12 @@ if(location.search.indexOf("key=")>=0){history.replaceState(null,"",location.pat
     $('nowcard').style.display=running||d.job.log?'flex':'none';
     $('run').disabled=running;$('stop').style.display=running?'':'none';
     if(pr){$('nowname').textContent=pr.name;var mins=Math.max(0,Math.round((Date.now()/1000-pr.started)/60));
-      $('nowinfo').textContent='Fil '+pr.index+' av '+pr.total+' · '+mins+' min';$('nowbar').style.width=(100*(pr.index-1)/Math.max(1,pr.total))+'%'}
+      var PH={backup:'Lager EL-backup',convert:'Konverterer video',mux:'Setter sammen ny fil',verify:'Sjekker resultatet'};
+      var fr=pr.fraction!=null?pr.fraction:0, inFile=pr.steps?((pr.step-1)+(pr.phase==='verify'?0.5:fr))/pr.steps:0;
+      var parts=['Fil '+pr.index+' av '+pr.total];
+      if(pr.phase){parts.push('Steg '+pr.step+' av '+pr.steps+': '+(PH[pr.phase]||pr.phase)+(pr.fraction!=null&&pr.phase!=='verify'?' '+Math.round(fr*100)+' %':''))}
+      parts.push(mins+' min');
+      $('nowinfo').textContent=parts.join(' · ');$('nowbar').style.width=(100*((pr.index-1)+inFile)/Math.max(1,pr.total)).toFixed(1)+'%'}
     else{$('nowname').textContent=running?'Forbereder…':'Siste kjøring';$('nowinfo').textContent='';$('nowbar').style.width=running?'0%':'100%'}
     $('log').textContent=d.job.log||'';
 
@@ -4297,8 +4340,9 @@ class DoviConvertApp:
         Also publishes progress and an activity entry for the web interface.
         """
         idx, total = self.progress_ctx or (1, 1)
-        Activity.set_progress({"file": str(filepath), "name": filepath.name, "index": idx,
-                               "total": total, "started": int(time.time()), "pid": os.getpid()})
+        self._progress_base = {"file": str(filepath), "name": filepath.name, "index": idx,
+                               "total": total, "started": int(time.time()), "pid": os.getpid()}
+        Activity.set_progress(self._progress_base)
         res = 130
         self.skip_reason = None
         try:
@@ -4316,6 +4360,12 @@ class DoviConvertApp:
                 Activity.log("skipped", filepath, self.last_fail_reason)
             self.progress_ctx = None
         return res
+
+    def _set_phase(self, phase: str, step: int, steps: int) -> None:
+        """Tell the web interface which step of the current file is running."""
+        base = getattr(self, "_progress_base", None)
+        if base:
+            Activity.set_progress(dict(base, phase=phase, step=step, steps=steps))
 
     def _cmd_convert(self, filepath: Path, mode: str = "manual", batch_source_dir: Optional[Path] = None) -> int:
         """Convert a single file (see cmd_convert)."""
@@ -4338,7 +4388,10 @@ class DoviConvertApp:
 
         # 1b. Create EL backup if --backup flag is set
         self._backup_archive_path = None  # Reset for this conversion
+        phase_steps = 3
         if self.config.create_backup:
+            phase_steps = 4
+            self._set_phase("backup", 1, phase_steps)
             backup_mgr = BackupManager(self)
             archive_path = backup_mgr._get_archive_path(filepath)
 
@@ -4389,15 +4442,18 @@ class DoviConvertApp:
         
         # 3. Conversion
         try:
+            self._set_phase("convert", phase_steps - 2, phase_steps)
             res = self._convert_perform_conversion(filepath, conv_hevc)
             if res != 0:
                 return res
                 
             # 4. Muxing
             total_steps = getattr(self, '_total_steps', 3)
+            self._set_phase("mux", phase_steps - 1, phase_steps)
             res = self._convert_mux(filepath, conv_hevc, temp_mkv, fps_orig, total_steps)
             if res != 0:
                 return res
+            self._set_phase("verify", phase_steps, phase_steps)
 
             # 5. Finalize
             return self._convert_finalize(filepath, temp_mkv, backup_mkv, conv_hevc, start_time, orig_size, final_output_path, total_steps)
@@ -5014,6 +5070,7 @@ class DoviConvertApp:
                 print("---------------------------------------------------")
 
                 # Re-analyze for fresh state
+                self.progress_ctx = (idx, queue_count)
                 self.analyze_file(filepath)
                 self.last_fail_reason = ""
 
