@@ -5469,6 +5469,14 @@ class DoviConvertApp:
                     seen.add(key)
                     files.append((lib, f))
 
+        # Torrent data in download folders and second hardlinked names aren't library
+        # files of their own (the same rule `auto` follows)
+        kept, left_out = MediaLibrary.dedupe_hardlinks([f for _, f in files])
+        if left_out:
+            keep = set(kept)
+            files = [(lib, f) for lib, f in files if f in keep]
+            print(f"{BLUE}[i] Not counted: {len(left_out)} file(s) in download folders or hardlinked twice.{RESET}")
+
         print(f"{BLUE}Checking {len(files)} MKV file(s) in {len(dirs)} folder(s)...{RESET}")
         if not files:
             return 0
